@@ -1,8 +1,10 @@
 // The return address of a Telegram message held while Bloks drains.
 // It belongs to that queued request, never to later turns in the lane.
 import type { Message, Store } from "./store.ts";
-import { send, TelegramError, type TelegramState } from "./telegram.ts";
-import { telegramReply, type TelegramText } from "./telegram-reply.ts";
+import { mayHaveArrived, send, TelegramError, type TelegramState } from "./telegram.ts";
+import { botWords, telegramReply, type TelegramText } from "./telegram-reply.ts";
+import type { NoticeDelivery } from "./telegram-notices.ts";
+import { telegramOpenUi } from "./telegram-openui.ts";
 
 export interface TelegramReply {
   chatId: number;
@@ -28,10 +30,13 @@ export class TelegramReturns {
   private files?: (laneId: string, chatId: number, said: Message[], reply: TelegramReply) => Promise<void>;
   private sends = new Set<Promise<void>>();
   private redact: (text: string) => string;
+  private told?: (laneId: string, reply: TelegramReply, text: string, delivery: NoticeDelivery) => void;
 
   /** `files` sends what the turn left after its answer has gone. Only
    * then: an answer that did not arrive should not be followed by files
-   * with nothing to say what they are. */
+   * with nothing to say what they are. `told` hears of a stand-in sent
+   * for an answer that had no words, and how it went, so the agent's
+   * next turn can be told (server/telegram-notices.ts). */
   constructor(
     store: Store,
     state: (laneId: string, reply: TelegramReply) => TelegramState,
@@ -39,6 +44,7 @@ export class TelegramReturns {
     notice: (laneId: string, text: string) => void,
     files?: (laneId: string, chatId: number, said: Message[], reply: TelegramReply) => Promise<void>,
     redact: (text: string) => string = (text) => text,
+    told?: (laneId: string, reply: TelegramReply, text: string, delivery: NoticeDelivery) => void,
   ) {
     this.store = store;
     this.state = state;
@@ -46,6 +52,7 @@ export class TelegramReturns {
     this.notice = notice;
     this.files = files;
     this.redact = redact;
+    this.told = told;
   }
 
   get busy() { return this.sends.size > 0; }
@@ -114,7 +121,7 @@ export class TelegramReturns {
       const boundary = after ? transcript.findIndex((m) => m.id === after) : -1;
       const said = failure ? [] : transcript.slice(boundary + 1);
       const answer: TelegramText = failure !== undefined ? { text: failure, markdown: false } :
-        telegramReply(said, this.redact);
+        this.answerOf(laneId, said);
       // The text is captured before another turn can move the transcript.
       const run = this.say(laneId, group, chatId, answer, said);
       this.sends.add(run);
@@ -122,6 +129,25 @@ export class TelegramReturns {
         console.error("[bloks] Telegram return could not be recorded:", error);
       });
     }
+  }
+
+  /** A held request's answer reads as a live turn's does: interface in the
+   * reply is carried as text, within what the agent may show, so words
+   * around it never stand in for the whole answer (GitHub 547). A reply
+   * with no interface, or one the projection cannot read, is the plain
+   * reply as before. */
+  private answerOf(laneId: string, said: Message[]): TelegramText {
+    const reply = said.findLast(botWords);
+    if (reply) {
+      const owner = this.store.bots.find((bot) => bot.tasks.some((lane) => lane.id === laneId));
+      try {
+        const shown = telegramOpenUi(reply, owner?.withoutComponents, this.redact);
+        if (shown) return shown;
+      } catch {
+        // the plain reply below still goes
+      }
+    }
+    return telegramReply(said, this.redact);
   }
 
   private async say(laneId: string, requests: Message[], chatId: number, answer: TelegramText, said: Message[]) {
@@ -138,6 +164,10 @@ export class TelegramReturns {
     // Synchronous atomic message writes, before any network I/O.
     change({ state: "sending", parts: 0 });
     let parts = 0;
+    let stopped = false;
+    // a stand-in the agent may hear of counts as taken only with Telegram's
+    // receipt; an answer with words is sent as it always was
+    const receipt = Boolean(answer.empty) && !reply.delegate;
     try {
       await send(state.token, chatId, answer.text, answer.markdown, () => {
         change({ parts: ++parts });
@@ -145,16 +175,26 @@ export class TelegramReturns {
         if (!current.enabled || current.token !== state.token || current.generation !== state.generation) throw new Error("the Telegram connection changed during the answer");
       }, () => {
         const current = this.state(laneId, reply);
-        return Boolean(current.enabled && current.token === state.token && current.generation === state.generation);
-      });
+        stopped = !(current.enabled && current.token === state.token && current.generation === state.generation);
+        return !stopped;
+      }, false, receipt);
       change({ state: "sent", parts });
+      if (answer.empty) this.tell(laneId, reply, answer.text, "sent");
     } catch (error) {
       const uncertain = !(error instanceof TelegramError);
       change({ state: uncertain ? "uncertain" : "failed", parts });
+      // The agent is told a refusal only when nothing of it can have
+      // arrived, and nothing when Bloks stopped it before any of it left.
+      if (answer.empty && !(stopped && !parts)) this.tell(laneId, reply, answer.text, uncertain || mayHaveArrived(error) ? "uncertain" : "failed");
       const partly = parts > 0 ? " It was partly delivered." : uncertain ? " It may have been delivered." : "";
       this.notice(laneId, `The answer ${uncertain ? "may not have reached" : "was not fully sent to"} Telegram.${partly} It has not been sent again. The answer is in the app.`);
       return;
     }
     if (said.length) await this.files?.(laneId, chatId, said, reply).catch(() => {});
+  }
+
+  private tell(laneId: string, reply: TelegramReply, text: string, delivery: NoticeDelivery) {
+    try { this.told?.(laneId, reply, text, delivery); }
+    catch (error) { console.error("[bloks] A Telegram notice could not be kept for the agent:", error); }
   }
 }

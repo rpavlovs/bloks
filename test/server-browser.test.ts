@@ -90,6 +90,9 @@ test("the person's input is checked and bounded before any of it reaches a page"
   assert.deepEqual(readViewport({ width: 900, height: 600, scale: 2 }, { relay: true }), { width: 900, height: 600, scale: 1 });
   assert.deepEqual(readViewport({ width: 9000, height: 9000, scale: 9 }), { width: 2560, height: 1600, scale: 2 });
   assert.equal(readViewport({ width: 100, height: 600 }), null);
+  // a phone's viewport chosen in the panel says so; anything else is not one
+  assert.deepEqual(readViewport({ width: 375, height: 812, scale: 2, mobile: true }), { width: 375, height: 812, scale: 2, mobile: true });
+  assert.equal(readViewport({ width: 375, height: 812, mobile: "yes" })?.mobile, undefined);
 });
 
 test("the person opens a page and watches it as pictures, laid out at their panel's size, and signed in as Chrome", async (t) => {
@@ -115,14 +118,20 @@ test("the person opens a page and watches it as pictures, laid out at their pane
   assert.equal(Buffer.from(first.frame!.jpeg, "base64").toString(), "frame 1 of https://docs.example");
   assert.equal(first.frame!.width, 700);
   assert.deepEqual(tab.cast, { format: "jpeg", quality: 60, maxWidth: 1400, maxHeight: 1000, everyNthFrame: 1 });
+  // on a sharp screen Chrome's picture is followed by a screenshot, which
+  // keeps the scale, laid out at the same size
+  const sharpened = await w.browser.screen(first.frame!.seq, { waitMs: 2_000 });
+  assert.equal(Buffer.from(sharpened.frame!.jpeg, "base64").toString(), "shot of https://docs.example");
+  assert.equal(sharpened.frame!.width, 700);
   // nothing new: the wait ends empty-handed
-  const none = await w.browser.screen(first.frame!.seq, { waitMs: 50 });
+  const none = await w.browser.screen(sharpened.frame!.seq, { waitMs: 50 });
   assert.equal(none.frame, null);
-  // the page changes: the waiting look gets it at once
-  const waiting = w.browser.screen(first.frame!.seq, { waitMs: 2_000 });
+  // the page changes: the waiting look gets it, sharp, at once
+  const waiting = w.browser.screen(sharpened.frame!.seq, { waitMs: 2_000 });
   w.fake().repaint(tab.targetId);
   const second = await waiting;
-  assert.equal(second.frame!.seq, first.frame!.seq + 1);
+  assert.equal(second.frame!.seq, sharpened.frame!.seq + 1);
+  assert.equal(Buffer.from(second.frame!.jpeg, "base64").toString(), "shot of https://docs.example");
   // a panel from before a restart asks after a number this one never had
   assert.ok((await w.browser.screen(10_000, { waitMs: 50 })).frame, "it is shown the latest picture");
 

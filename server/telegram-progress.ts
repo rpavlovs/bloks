@@ -15,6 +15,14 @@ export class TurnProgress {
   private failed?: string;
   /** Which of the lane's turns the captured end was. */
   private endedIn?: number;
+  /** A component may be added only to the exact request and selected text
+   * captured at this completion, never a later re-selection. */
+  private componentCapture?: { request: string; reply: string; requestId: string; replyId: string };
+  private componentsExcluded = false;
+  /** Whether the captured end may add a component, kept for a steer whose
+   * end came before its receipt. */
+  private endEligible = false;
+  private componentRequest?: string;
   private join?: { after?: string; accepted: boolean };
   private progress: Progress;
   private messages: () => readonly Message[];
@@ -50,6 +58,7 @@ export class TurnProgress {
       // the old turn did not consume this request
       this.finished = undefined;
       this.failed = undefined;
+      this.componentCapture = undefined;
       return;
     }
     this.join.accepted = true;
@@ -60,7 +69,10 @@ export class TurnProgress {
       this.finished = undefined;
       this.failed = undefined;
     }
-    if (this.finished !== undefined) void this.stop();
+    if (this.finished !== undefined) {
+      this.capture();
+      void this.stop();
+    }
   }
 
   private span(): Message[] {
@@ -109,7 +121,7 @@ export class TurnProgress {
   /** Capture before another turn can start, even if the waiter or the
    * answer send itself has to wait. A still-queued request is not this turn.
    * `failure` is why the turn could not run, said instead of its span. */
-  ended(failure?: string): void {
+  ended(failure?: string, componentEligible = true): void {
     // While a steer is still being asked, a later end replaces an earlier
     // one: joined() keeps only the end of the turn the words went into.
     const tentative = this.join?.accepted === false;
@@ -117,8 +129,30 @@ export class TurnProgress {
     this.finished = this.span();
     this.failed = failure;
     this.endedIn = this.turn?.();
+    this.endEligible = componentEligible;
     // A refusal discards this tentative end and queues a different turn.
-    if (!tentative) void this.stop();
+    // An accepted steer captures once it is confirmed (joined).
+    if (!tentative) {
+      this.capture();
+      void this.stop();
+    }
+  }
+
+  /** The reply this request's answer is, and the request itself, as they
+   * are at the end of the turn that took it. A turn that went on with it
+   * (a retry, the backup, a pickup) or that its words joined mid-way is
+   * still that turn, and its last reply is the one the ordinary answer
+   * already sends, so it shows the same interface a direct start's does
+   * (GitHub 573). What makes it this request's is unchanged: the row
+   * named before its engine was asked, the reply from the end that
+   * consumed it, and both checked again at handoff. */
+  private capture(): void {
+    this.componentCapture = undefined;
+    const request = this.taken();
+    const reply = this.finished?.findLast(botWords);
+    if (this.endEligible && !this.componentsExcluded && request && request.id === this.componentRequest && reply) {
+      this.componentCapture = { request: JSON.stringify(request), reply: JSON.stringify(reply), requestId: request.id, replyId: reply.id };
+    }
   }
 
   /** Empty output is still a completed request. */
@@ -134,6 +168,27 @@ export class TurnProgress {
   answerSpan(): readonly Message[] {
     if (!this.taken()) return [];
     return this.finished ?? this.span();
+  }
+
+  /** Only an explicitly identified request may capture a component: the
+   * queued waiter's own row, or the row a direct start wrote. A second,
+   * different one leaves neither able to. */
+  allowComponentsFor(requestId: string): void {
+    if (this.componentRequest !== undefined && this.componentRequest !== requestId) this.componentsExcluded = true;
+    this.componentRequest ??= requestId;
+  }
+
+  componentSource(): { message: Message; current: () => boolean } | null {
+    const captured = this.componentCapture;
+    if (!captured || !this.completed || this.failed !== undefined || this.componentsExcluded) return null;
+    const current = () => {
+      const rows = this.messages();
+      const request = rows.find((m) => m.id === captured.requestId);
+      const reply = rows.find((m) => m.id === captured.replyId);
+      return Boolean(request && reply && !request.deleted && !request.queued && !request.unsent &&
+        botWords(reply) && JSON.stringify(request) === captured.request && JSON.stringify(reply) === captured.reply);
+    };
+    return current() ? { message: JSON.parse(captured.reply) as Message, current } : null;
   }
 
   stop(): Promise<void> {

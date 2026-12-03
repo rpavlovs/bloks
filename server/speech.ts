@@ -20,6 +20,7 @@ import { Readable } from "node:stream";
 
 import type { AppConfig } from "./config.ts";
 import { isHosted } from "./hosted.ts";
+import { keysFileSnapshot } from "./keys-file.ts";
 
 export const VOICE_PROVIDERS = ["elevenlabs", "openai", "fish", "xai", "chatterbox", "system"] as const;
 export type VoiceProvider = (typeof VOICE_PROVIDERS)[number];
@@ -196,6 +197,53 @@ function openaiKey(cfg: AppConfig): string | undefined {
   // money are the worst kind
   if (cfg.speech?.useDiscoveredOpenAI) return discoveredOpenAIKey()?.key;
   return undefined;
+}
+
+/** Where a key for hearing alone can come from: the keys file named at
+ * launch (server/keys-file.ts). */
+export const HEARING_KEY_SOURCES = ["file"] as const;
+export type HearingKeySource = (typeof HEARING_KEY_SOURCES)[number];
+
+/** Whether the person allowed a found key for hearing alone. Its own yes,
+ * apart from useDiscoveredOpenAI, which also gives agents OpenAI's voices,
+ * billed per character: this one turns speech into text and nothing
+ * else, so nothing that speaks ever reads it. */
+function hearingKeyAllowed(cfg: AppConfig): boolean {
+  return cfg.speech?.hearingKey?.source === "file" && Boolean(cfg.speech.hearingKey.id);
+}
+
+type HearingOpenAISource = "pasted" | "env" | "codex" | "file";
+
+/** The OpenAI key that hears, and its source: one
+ * saved or consented for speech, as before, else the keys file's, when
+ * the person allowed it for hearing. Read at each use, so a key rotated
+ * in the file is the next one used. */
+function hearingOpenAI(cfg: AppConfig): { key: string; source: HearingOpenAISource } | undefined {
+  if (cfg.speech?.openaiKey) return { key: cfg.speech.openaiKey, source: "pasted" };
+  const discovered = cfg.speech?.useDiscoveredOpenAI ? discoveredOpenAIKey() : null;
+  if (discovered) return discovered;
+  if (hearingChoice(cfg) !== "openai" || !hearingKeyAllowed(cfg)) return undefined;
+  const snapshot = keysFileSnapshot();
+  return snapshot && snapshot.id === cfg.speech?.hearingKey?.id ? { key: snapshot.key, source: "file" } : undefined;
+}
+
+/** The key for hearing alone as the owner's Settings shows it: allowed or
+ * offered, from which file, and whether a key is there now. Never the key,
+ * and nothing else from the file. */
+export function hearingKeyStatus(cfg: AppConfig): {
+  hearingKey?: { source: HearingKeySource; label: string; found: boolean };
+  hearingKeyOffer?: { source: HearingKeySource; label: string; id: string };
+} {
+  const snapshot = keysFileSnapshot();
+  const bound = cfg.speech?.hearingKey;
+  const result: ReturnType<typeof hearingKeyStatus> = {};
+  if (bound?.id && bound.label) {
+    result.hearingKey = { source: "file", label: bound.label, found: snapshot?.id === bound.id };
+  }
+  if (snapshot && snapshot.id !== bound?.id) {
+    result.hearingKeyOffer = { source: "file", label: snapshot.label, id: snapshot.id };
+  }
+  return result;
 }
 
 /** xAI's voice key: one saved for speech, else the Grok engine's. Unlike
@@ -453,6 +501,10 @@ export function speechConfigured(cfg: AppConfig): {
   openaiAvailable?: "env" | "codex";
   /** What turns speech into text, and what it could be. */
   hearing: HearingStatus;
+  /** A found key allowed for hearing alone, and whether it is there now. */
+  hearingKey?: { source: HearingKeySource; label: string; found: boolean };
+  /** A found key that could hear, awaiting the person's yes. */
+  hearingKeyOffer?: { source: HearingKeySource; label: string; id: string };
 } {
   const discovered = cfg.speech?.openaiKey ? null : discoveredOpenAIKey();
   const consented = Boolean(cfg.speech?.useDiscoveredOpenAI);
@@ -470,6 +522,7 @@ export function speechConfigured(cfg: AppConfig): {
     ...(discovered && consented ? { openaiSource: discovered.source } : {}),
     ...(discovered && !consented ? { openaiAvailable: discovered.source } : {}),
     hearing: hearingStatus(cfg),
+    ...hearingKeyStatus(cfg),
   };
 }
 
@@ -699,8 +752,21 @@ export const WHISPER_MODEL = "whisper-1";
  * browser that records something less compressed. */
 export const HEAR_MAX_BYTES = 8 * 1024 * 1024;
 
+/**
+ * What the microphone in a message box uses in the Mac app, where the
+ * Mac can hear as well as whoever is set up here. The Mac unless the
+ * person says otherwise: it writes as you speak, works offline and costs
+ * nothing, and an OpenAI key saved for voices should not quietly start
+ * paying for every sentence dictated. Anywhere without the Mac's
+ * recognizer, dictation is heard here whatever this says.
+ */
+export const DICTATION_CHOICES = ["mac", "hearer"] as const;
+export type DictationChoice = (typeof DICTATION_CHOICES)[number];
+
 export interface HearingStatus {
   choice: HearingChoice;
+  /** What a message box's microphone uses where both can hear. */
+  dictation: DictationChoice;
   /** Who hears on the server: the one chosen, when it is set up; the
    * first that is, for automatic and for the Mac (whose recognizer only
    * the app's window has, so anything else hears with this); or null. */
@@ -708,6 +774,7 @@ export interface HearingStatus {
   whisper: boolean;
   /** Not a secret: the person's own server, shown so the field prefills. */
   whisperUrl?: string;
+  openaiSource?: "pasted" | "environment" | "codex" | "hearing-file";
 }
 
 export function hearingChoice(cfg: AppConfig): HearingChoice {
@@ -715,12 +782,16 @@ export function hearingChoice(cfg: AppConfig): HearingChoice {
   return (HEARING_CHOICES as readonly string[]).includes(saved ?? "") ? (saved as HearingChoice) : "auto";
 }
 
+export function dictationChoice(cfg: AppConfig): DictationChoice {
+  return cfg.speech?.dictation === "hearer" ? "hearer" : "mac";
+}
+
 /** Who turns speech into text here, or null with nothing set up. */
 export function hearer(cfg: AppConfig): Hearer | null {
   const ready: Record<Hearer, boolean> = {
     whisper: Boolean(whisperUrl(cfg)),
     elevenlabs: Boolean(cfg.speech?.elevenlabsKey),
-    openai: Boolean(openaiKey(cfg)),
+    openai: Boolean(hearingOpenAI(cfg)),
   };
   const choice = hearingChoice(cfg);
   if (choice === "whisper" || choice === "elevenlabs" || choice === "openai") return ready[choice] ? choice : null;
@@ -729,17 +800,45 @@ export function hearer(cfg: AppConfig): Hearer | null {
 
 export function hearingStatus(cfg: AppConfig): HearingStatus {
   const whisper = whisperUrl(cfg);
+  const engine = hearer(cfg);
+  const discovered = cfg.speech?.useDiscoveredOpenAI ? discoveredOpenAIKey() : null;
+  const openaiSource = engine !== "openai" ? undefined
+    : cfg.speech?.openaiKey ? "pasted"
+    : discovered?.source === "env" ? "environment"
+    : discovered?.source === "codex" ? "codex"
+    : "hearing-file";
   return {
     choice: hearingChoice(cfg),
-    engine: hearer(cfg),
+    dictation: dictationChoice(cfg),
+    engine,
+    ...(openaiSource ? { openaiSource } : {}),
     whisper: Boolean(whisper),
     ...(whisper ? { whisperUrl: whisper } : {}),
   };
 }
 
-/** Why nothing can hear, said as the thing to set up. */
+/** Why nothing can hear, said as the thing to set up: an approved key
+ * from the keys file that is gone or not selected, one found there and
+ * not approved, or what the chosen hearer lacks. */
 export function nobodyHears(cfg: AppConfig): string {
-  switch (hearingChoice(cfg)) {
+  const choice = hearingChoice(cfg);
+  // the keys file's key hears only with OpenAI chosen: automatic never
+  // picks it, nor the Mac, which hears the same way here
+  const unchosen = choice === "auto" || choice === "mac";
+  if ((unchosen || choice === "openai") && !openaiKey(cfg)) {
+    const status = hearingKeyStatus(cfg);
+    if (hearingKeyAllowed(cfg)) {
+      return unchosen && status.hearingKey?.found
+        ? "An OpenAI transcription key is approved. Select OpenAI in Settings, Voices to use it."
+        : "The approved transcription key is unavailable. Check its source in Settings, Voices.";
+    }
+    if (status.hearingKeyOffer) {
+      return unchosen
+        ? "An OpenAI key for hearing is waiting for your approval. Approve it in Settings, Voices, then select OpenAI for hearing."
+        : "An OpenAI key for hearing is waiting for your approval. Approve it in Settings, Voices.";
+    }
+  }
+  switch (choice) {
     case "whisper":
       return "Hearing is set to your Whisper server, but none is saved. Add its address in Settings, Voices.";
     case "elevenlabs":
@@ -752,34 +851,45 @@ export function nobodyHears(cfg: AppConfig): string {
 }
 
 /** A recording that could not be turned into text. `status` is the
- * answer when one came; `vendor` is null when nothing could hear at all. */
+ * answer when one came; `vendor` is null when nothing could hear at all.
+ * `advice` is the same, for where the Whisper server's address should not
+ * go, since it can carry any path: the server named, not shown. */
 export class HearingError extends Error {
   readonly vendor: Hearer | null;
   readonly status?: number;
-  constructor(message: string, vendor: Hearer | null, status?: number) {
+  readonly advice: string;
+  constructor(message: string, vendor: Hearer | null, status?: number, advice = message) {
     super(message);
     this.vendor = vendor;
     this.status = status;
+    this.advice = advice;
   }
 }
 
 /**
  * A refused transcription, said as what to do about it. Never the
  * vendor's own words: what they echo back can be the audio's words, or
- * the key, and this is shown on screens and sent to phones.
+ * the key, and this is shown on screens and sent to phones. Without
+ * `where`, the Whisper server is named rather than shown. A refused key
+ * from the approved keys file is fixed where that file is kept, not by
+ * pasting another over it.
  */
-export function hearingError(vendor: Hearer, status: number, where?: string): string {
+export function hearingError(vendor: Hearer, status: number, where?: string, source: HearingOpenAISource = "pasted"): string {
   if (vendor === "whisper") {
-    const at = where ?? "the Whisper server";
     if (status === 404 || status === 405) {
-      return `${at} answered, but not as a Whisper server: it has no /v1/audio/transcriptions. Check the address in Settings, Voices.`;
+      return `${where ?? "Your Whisper server"} answered, but not as a Whisper server: it has no /v1/audio/transcriptions. Check the address in Settings, Voices.`;
     }
     if (status === 400 || status === 413 || status === 415 || status === 422) return `The Whisper server could not read that recording (${status}). Try again.`;
     if (status >= 500) return `The Whisper server failed to hear that (${status}). Its own log says why.`;
-    return `The Whisper server at ${at} answered ${status}.`;
+    return where ? `The Whisper server at ${where} answered ${status}.` : `Your Whisper server answered ${status}.`;
   }
   const name = HEARER_NAMES[vendor];
-  if (status === 401 || status === 403) return `${name} did not accept the key. Paste a new one in Settings, Voices.`;
+  if (status === 401 || status === 403) {
+    if (vendor === "openai" && source === "file") return `${name} did not accept the approved transcription key. Check its source in Settings, Voices.`;
+    if (vendor === "openai" && source === "env") return `${name} did not accept the key from the environment. Check the environment key used for hearing.`;
+    if (vendor === "openai" && source === "codex") return `${name} did not accept the key from Codex. Check the Codex key used for hearing.`;
+    return `${name} did not accept the key. Paste a new one in Settings, Voices.`;
+  }
   if (status === 402) return `${name} says the account has no credit left. Add some, then try again.`;
   if (status === 429) return `${name} is limiting requests just now, or the account is out of credit. Try again shortly.`;
   if (status === 400 || status === 413 || status === 415 || status === 422) return `${name} could not read that recording (${status}). Try again.`;
@@ -791,12 +901,19 @@ export function hearingError(vendor: Hearer, status: number, where?: string): st
 function unheard(vendor: Hearer, where: string | undefined, error: unknown): HearingError {
   const slow = ["TimeoutError", "AbortError"].includes((error as { name?: string })?.name ?? "");
   if (vendor === "whisper") {
-    return new HearingError(
-      slow
-        ? `The Whisper server at ${where} took too long to answer. A first request can be slow while the model loads; try again.`
-        : `Nothing answered at ${where}. Start the Whisper server, or check the address in Settings, Voices.`,
-      vendor,
-    );
+    return slow
+      ? new HearingError(
+          `The Whisper server at ${where} took too long to answer. A first request can be slow while the model loads; try again.`,
+          vendor,
+          undefined,
+          "Your Whisper server took too long to answer. A first request can be slow while the model loads; try again.",
+        )
+      : new HearingError(
+          `Nothing answered at ${where}. Start the Whisper server, or check the address in Settings, Voices.`,
+          vendor,
+          undefined,
+          "Nothing answered at your Whisper server's address. Start the Whisper server, or check the address in Settings, Voices.",
+        );
   }
   const name = HEARER_NAMES[vendor];
   return new HearingError(
@@ -840,14 +957,21 @@ export async function hear(cfg: AppConfig, audio: Uint8Array, mime: string, name
   let url: string;
   let headers: Record<string, string> = {};
   const where = by === "whisper" ? whisperUrl(cfg)! : undefined;
+  let openaiSource: HearingOpenAISource = "pasted";
   if (by === "elevenlabs") {
     form.append("model_id", ELEVENLABS_TRANSCRIBE_MODEL);
     url = `${elevenlabsBase()}/v1/speech-to-text`;
     headers = { "xi-api-key": cfg.speech!.elevenlabsKey! };
   } else if (by === "openai") {
+    // the key and where it came from, read together and once for this
+    // recording: the file or the settings can change after hearer(), or
+    // while it is heard, and a refusal is told for the key that was sent
+    const openai = hearingOpenAI(cfg);
+    if (!openai) throw new HearingError(nobodyHears(cfg), null);
+    openaiSource = openai.source;
     form.append("model", OPENAI_TRANSCRIBE_MODEL);
     url = `${openaiBase()}/v1/audio/transcriptions`;
-    headers = { authorization: `Bearer ${openaiKey(cfg)}` };
+    headers = { authorization: `Bearer ${openai.key}` };
   } else {
     form.append("model", WHISPER_MODEL);
     form.append("response_format", "json");
@@ -862,10 +986,26 @@ export async function hear(cfg: AppConfig, audio: Uint8Array, mime: string, name
   }
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
-    throw new HearingError(hearingError(by, res.status, where), by, res.status);
+    throw new HearingError(hearingError(by, res.status, where, openaiSource), by, res.status, hearingError(by, res.status, undefined, openaiSource));
   }
   const body: any = await res.json().catch(() => null);
   return { text: typeof body?.text === "string" ? body.text.trim().slice(0, 20_000) : "", by };
+}
+
+/**
+ * A voice message from a phone that could not be heard. The message is
+ * what any chat is told, inside a sentence of its own: a refusal's status
+ * alone. `advice` is what the owner's own chat is told, in sentences of
+ * its own: why, and what to do about it where the key comes from, as
+ * Settings says it (hearingError, unheard, nobodyHears). Neither carries
+ * the vendor's words, the key or the Whisper server's address.
+ */
+export class Untranscribed extends Error {
+  readonly advice: string;
+  constructor(message: string, advice: string) {
+    super(message);
+    this.advice = advice;
+  }
 }
 
 /** A voice message from a phone, to text. */
@@ -873,11 +1013,17 @@ export async function transcribe(cfg: AppConfig, audio: Uint8Array, name: string
   try {
     return (await hear(cfg, audio, mime, name)).text;
   } catch (e) {
-    // Only the status: this ends up in a reply on somebody's phone, said
-    // inside a sentence of its own.
-    if (e instanceof HearingError && e.vendor && e.status) throw new Error(`${HEARER_NAMES[e.vendor]} answered ${e.status}`);
-    throw e;
+    if (!(e instanceof HearingError)) throw e;
+    throw new Untranscribed(e.vendor && e.status ? `${HEARER_NAMES[e.vendor]} answered ${e.status}` : e.advice, e.advice);
   }
+}
+
+/** For the owner's own chat: why a voice message could not be heard and
+ * what to do, as Settings says it. With no error, why nothing hears here;
+ * undefined for an error that did not come from hearing. */
+export function hearingAdvice(cfg: AppConfig, error?: unknown): string | undefined {
+  if (error === undefined) return nobodyHears(cfg);
+  return error instanceof Untranscribed ? error.advice : undefined;
 }
 
 /** A client-supplied voice, shape-checked. */
