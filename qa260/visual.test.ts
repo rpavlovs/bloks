@@ -103,6 +103,10 @@ test("QA-260: sandboxed browser and the built owner card", { timeout: 240_000 },
       const agent = page.getByText("Fixture agent", { exact: true }).first();
       await agent.waitFor({ state: "visible", timeout: 25_000 });
       await agent.click();
+      // A newly hired agent opens on its Settings page; the chat is one
+      // button away (run 47104275216 showed it).
+      const openChat = page.getByRole("button", { name: "Open chat" }).first();
+      if (await openChat.waitFor({ state: "visible", timeout: 5_000 }).then(() => true, () => false)) await openChat.click();
       const heading = page.getByText(TITLE, { exact: true }).last();
       await heading.waitFor({ state: "visible", timeout: 20_000 });
       const path = page.getByText(file, { exact: true }).last();
