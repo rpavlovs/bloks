@@ -6,7 +6,7 @@
 # binary and fail later at package time with nothing obvious to blame.
 allowBuilds:
   # Both fetch a platform binary during install and are useless without it.
-  electron: true
+  electron: false
   esbuild: true
   # Windows installer tooling, needed by the Windows build job.
   electron-winstaller: true

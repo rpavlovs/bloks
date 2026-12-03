@@ -100,15 +100,20 @@ const DRIVER_KIND = "claudeAgent";
  * own aliases, which always mean the newest model in that family, and any
  * other model id can be typed into the picker, since the CLI takes
  * whatever `--model` it is given. The picker says which of these it is.
+ *
+ * A `successor` is a pair kept here, with the list, for "upgrade to the
+ * new version" (server/model-instructions.ts): a newer version of the
+ * same model, released to replace it. Only between models on this list,
+ * and changed with it in a release. The Latest aliases are not a lineage.
  */
 const MODELS: ModelCatalog = {
   default: "claude-sonnet-5",
   options: [
     { id: "claude-fable-5-2", label: "Claude Fable 5.2" },
-    { id: "claude-fable-5-1", label: "Claude Fable 5.1" },
+    { id: "claude-fable-5-1", label: "Claude Fable 5.1", successor: "claude-fable-5-2" },
     { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
-    { id: "claude-fable-5", label: "Claude Fable 5" },
-    { id: "claude-opus-5", label: "Claude Opus 5" },
+    { id: "claude-fable-5", label: "Claude Fable 5", successor: "claude-fable-5-1" },
+    { id: "claude-opus-5", label: "Claude Opus 5", successor: "claude-opus-5-5" },
     { id: "claude-sonnet-5", label: "Claude Sonnet 5" },
     { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
     { id: "opus", label: "Latest Opus" },
@@ -167,6 +172,20 @@ function decodeConfig(raw: unknown): ClaudeConfig {
 // (screen-servers.ts), which the ACP agents are handed too
 const SANDBOX_HELPER = helperEntry("sandbox-proxy");
 const PERMISSION_HELPER = helperEntry("permission-proxy");
+const TOPIC_FOLDER_HOOK = helperEntry("topic-folder-hook");
+
+/** One word for a POSIX shell, whatever is in it. */
+const shellWord = (word: string) => `'${word.replace(/'/g, "'\\''")}'`;
+
+/** The settings that hand Claude Code the topic folder hook: a PreToolUse
+ * check on its own file tools, run as plain node, with the folders this
+ * turn may write in as its arguments. */
+export function topicFolderSettings(dirs: readonly string[], node = process.execPath, hook = TOPIC_FOLDER_HOOK): string {
+  const command = ["ELECTRON_RUN_AS_NODE=1", shellWord(node), shellWord(hook), ...dirs.map(shellWord)].join(" ");
+  return JSON.stringify({
+    hooks: { PreToolUse: [{ matcher: "Write|Edit|MultiEdit|NotebookEdit", hooks: [{ type: "command", command }] }] },
+  });
+}
 
 /** Socket path for a turn's permission bridge. Short and thread-derived:
  * unix socket paths have a length limit that full ids would risk. A home
@@ -396,7 +415,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
       abort: () => void;
       cleanup: () => Promise<boolean>;
       /** More words for this turn, or false when it can no longer take them. */
-      steer: (text: string, onDispatch?: () => void) => boolean;
+      steer: (text: string, onDispatch?: () => void, onUnread?: () => void) => boolean;
       steerPrepared: (text: string, options: { onDispatch: () => void; onAcceptedLate?: () => void }) => Promise<"accepted" | "refused" | "uncertain">;
       broker?: AskBroker;
     }
@@ -533,6 +552,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
       // this agent's owner switched hooks off: a plugin's session-start
       // text would otherwise land in its context as if it were an order
       if (turn.noHooks || turn.person) argv.push("--settings", JSON.stringify({ disableAllHooks: true }));
+      // a room topic with a folder: its file tools are held to it, which
+      // the server asks only where hooks run (server/room-topics.ts)
+      else if (turn.writeOnly?.length && !turn.place) argv.push("--settings", topicFolderSettings(turn.writeOnly));
       if (turn.person) {
         argv.push("--setting-sources", "", "--strict-mcp-config", "--no-session-persistence");
         // one value per flag, so a folder name with a comma or a space in
@@ -1589,12 +1611,21 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
         checkCompletion();
         return true;
       };
-      const steer = (text: string, onDispatch?: () => void) => {
+      // The CLI queues words written mid-turn and reads them only at the
+      // next tool boundary. A turn stopped, stalled or crashed while they
+      // still wait behind a long call ends with them unread, and the CLI
+      // drops them (GitHub 527). So, where the CLI names what it takes
+      // (the receipts steerPrepared waits on), a steer that has none when
+      // the turn ends is told back to the harness as unread. No timer: a
+      // steer may wait as long as the call it waits behind.
+      const steer = (text: string, onDispatch?: () => void, onUnread?: () => void) => {
         if (sealed || stopping || exited || !inputOpen) return false;
         const previous = steered;
+        let id: string | null = null;
         try {
-          const accepted = say(text, () => { onDispatch?.(); steered = true; });
+          const accepted = say(text, () => { onDispatch?.(); steered = true; }, (value) => { id = value; });
           if (!accepted) steered = previous;
+          else if (id && onUnread) confirmations.set(id, { accepted: () => {}, ended: onUnread });
           return accepted;
         } catch (error) { steered = previous; throw error; }
       };
@@ -1790,7 +1821,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
         capabilities: { sessionModelSwitch: "in-session", efforts: CLAUDE_EFFORTS, screens: ALL_SCREENS },
         sendTurn,
 
-        steerTurn: async (threadId, text, options) => running.get(threadId)?.steer(text, options?.onDispatch) ?? false,
+        steerTurn: async (threadId, text, options) => running.get(threadId)?.steer(text, options?.onDispatch, options?.onUnread) ?? false,
 
         steerPrepared: async (threadId, expectedTurnId, text, options) => {
           const active = running.get(threadId);

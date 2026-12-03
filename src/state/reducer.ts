@@ -96,6 +96,21 @@ export interface OptionCardData {
   /** Present when an agent asked to add a new skill to the library and
    * use it (server/skill-requests.ts). Answered through its own route. */
   skillRequest?: SkillRequestPlan;
+  /** Present when an agent asked, on the owner's word, to set up hearing
+   * with an OpenAI key file (server/hearing-setup.ts). Answered through
+   * its own route, by the owner alone. */
+  hearingOffer?: HearingOfferPlan;
+}
+
+/** A prompt to set up hearing with a key file, as the server wrote it. */
+export interface HearingOfferPlan {
+  id: string;
+  laneId: string;
+  agentName: string;
+  path: string;
+  text: string;
+  state: "pending" | "applying" | "approved" | "declined" | "withdrawn" | "replaced" | "expired" | "failed" | "revoked";
+  outcome?: string;
 }
 
 /** A place an agent's card opens, as server/where.ts writes it. */
@@ -238,6 +253,9 @@ export interface Message {
    * started: shown in full, with a link to the exchange. Not sent to it. */
   afterAgent?: { peerId: string; peerName: string };
   telegramPerson?: { personId: string; name: string; requester: string; group?: { title: string } };
+  /** Written by the agent itself (its words to itself, or a job one
+   * posted), server marked: shown as the agent's, never as yours. */
+  selfSent?: true;
   /** Said on Telegram by someone the owner gave full access to this agent:
    * a turn with the agent's own tools, answered in their own chat. */
   telegramDelegate?: { personId: string; name: string; requester: string; group?: { title: string } };
@@ -402,6 +420,9 @@ export interface Message {
   replyTo?: { id?: string; author: string; excerpt: string; quote?: string };
   /** Said in one of a room's topics rather than its main stream. */
   topicId?: string;
+  /** Moved there from the main stream, and by whom ("owner", a person's
+   * id or "agent:<id>"). */
+  moved?: { by: string; at: number };
   /** artifact messages: a file the agent saved to its deliverables dir */
   artifact?: { name: string; mime: string; size: number };
   at: number;
@@ -583,6 +604,8 @@ export interface ConfigStatus {
   composio: { configured: boolean; apiKeyConfigured?: boolean };
   box: { configured: boolean };
   speech?: {
+    /** Server-lifetime marker captured when a person sends a message. */
+    instructionEpoch?: string;
     elevenlabs: boolean;
     openai: boolean;
     /** The Mac's own voices: no key, no account. */
@@ -598,6 +621,13 @@ export interface ConfigStatus {
     chatterboxUrl?: string;
     /** Who turns speech into text (src/lib/hearing.ts). */
     hearing?: HearingStatus;
+    /** An OpenAI key allowed for hearing alone, from the server's keys
+     * file or a key file the owner approved on an agent's request: which
+     * file, whether a key is there now, and whether it is another key
+     * than the one approved. */
+    hearingKey?: { source: "file" | "path"; label: string; found: boolean; changed?: true };
+    /** The same, found and not yet allowed. */
+    hearingKeyOffer?: { source: "file"; label: string; id: string };
   };
   /** Shared context for every agent, not a secret, so it round-trips;
    * `name` is what the owner is called, empty until they say. */
@@ -891,6 +921,8 @@ export interface Blok {
   olderMessages?: number;
   /** Its topics, each with a thread of its own (server/room-topics.ts). */
   topics?: import("../../server/room-topics.ts").RoomTopic[];
+  /** The owner lets the lead move people's messages into topics. */
+  leadRoutes?: boolean;
 }
 
 /** A New room dialog filled in before it opens: a room's team, ready to
@@ -1135,6 +1167,7 @@ export type Action =
   | { type: "connectProvider"; kind: string; key?: string; url?: string }
   | { type: "disconnectProvider"; kind: string }
   | { type: "configStatus"; config: ConfigStatus }
+  | { type: "hearingInstructionEpoch"; epoch: string }
   | { type: "credits"; credits: CreditsSummary }
   /** `lane` opens that conversation; without it, the one that pinged. */
   | { type: "select"; id: string; lane?: string }
@@ -1452,6 +1485,8 @@ export function reducer(state: AppState, action: Action): AppState {
       return { ...state, providers: action.providers };
     case "configStatus":
       return { ...state, config: action.config };
+    case "hearingInstructionEpoch":
+      return state.config?.speech ? { ...state, config: { ...state.config, speech: { ...state.config.speech, instructionEpoch: action.epoch } } } : state;
     case "credits":
       return state.config ? { ...state, config: { ...state.config, credits: action.credits } } : state;
     case "select":

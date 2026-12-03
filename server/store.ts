@@ -13,6 +13,7 @@ import { DATA_DIR } from "./config.ts";
 import { compactedNotice, readingFor, type Reading } from "./context.ts";
 import { newId, type ModelSelection, type ThreadId } from "./contracts.ts";
 import { readGoal, type Goal } from "./goals.ts";
+import { withNotice } from "./telegram-notices.ts";
 
 export type BlokColor =
   | "green"
@@ -132,6 +133,11 @@ export interface OptionCardData {
    * use it (server/skill-requests.ts): answered through its own route,
    * and added only on the person's Add. */
   skillRequest?: import("./skill-requests.ts").SkillRequestCard;
+  /** Present when an agent asked, on the owner's word, to set up hearing
+   * with a key file (server/hearing-setup.ts): the server's own prompt,
+   * answered by the owner alone, here or in the Telegram chat it was
+   * shown in. */
+  hearingOffer?: { id: string; laneId: string; agentName: string; path: string; text: string; state: import("./hearing-setup.ts").OfferState; outcome?: string };
   /** Present when a lead has proposed hiring a team (server/teams.ts). */
   team?: {
     room: string;
@@ -278,6 +284,21 @@ export interface Message {
   /** A completed fresh-session reset: persistent transcript information,
    * not a warning, reply, or new attention. */
   sessionReset?: boolean;
+  /** Server-created. Words an agent started with no other agent named as
+   * their sender: its own to itself, or a job one posted on the board. They
+   * carry no `from` and no `agent` note, and are never the person's words,
+   * however they read (server/model-instructions.ts). Never read from a
+   * client body. */
+  selfSent?: true;
+  /** Server-written, on the owner's own message: what an agent did with it
+   * as an instruction to change agents' models (server/model-instructions.ts),
+   * which agent and when, and the answer it got. One use per message: a
+   * second call answers this again and changes nothing. Never read from a
+   * client body. */
+  modelInstruction?: { botId: string; at: number; status: number; result: Record<string, unknown> };
+  /** The same for the owner's instruction to set up hearing
+   * (server/hearing-setup.ts), with the prompt it led to, if any. */
+  hearingInstruction?: { botId: string; at: number; status: number; result: Record<string, unknown>; offer?: string };
   /** Which person wrote a user message in a shared room: a person id from
    * server/people.ts. Absent means the owner, which is every message
    * written before rooms could be shared. */
@@ -328,6 +349,10 @@ export interface Message {
   /** Said in one of the room's topics (server/room-topics.ts), not its
    * main stream. */
   topicId?: string;
+  /** Moved from the main stream into its topic, by the room's lead or the
+   * owner (server/room-topics.ts): who moved it ("owner", a person's id or
+   * "agent:<id>") and when. Said in the main stream too. */
+  moved?: { by: string; at: number };
   /** artifact messages: a file the agent saved to its deliverables dir */
   artifact?: { name: string; mime: string; size: number };
   /** Sent while the lane was busy; drains into the next turn. Not part
@@ -567,6 +592,11 @@ export interface TaskRecord {
   /** A person used a separate session. The next owner turn receives the
    * bounded conversation so it learns that exchange without resuming it. */
   telegramExchangePending?: boolean;
+  /** What Bloks said in the owner's paired Telegram chat after this
+   * lane's turns, waiting for the owner's next turn here
+   * (server/telegram-notices.ts). Never a turn of its own, and never the
+   * owner's words. */
+  telegramNotices?: import("./telegram-notices.ts").TelegramNotice[];
   createdAt: number;
   /** Mail from senders the owner has not listed is answered here, and
    * nothing of the owner's runs here unasked (drainMail in
@@ -1317,6 +1347,25 @@ export class Store {
     this.saveBots();
   }
 
+  addTelegramNotice(threadId: string, notice: import("./telegram-notices.ts").TelegramNotice) {
+    const found = this.taskByThread(threadId);
+    if (!found) return;
+    found.task.telegramNotices = withNotice(found.task.telegramNotices, notice);
+    this.saveBots();
+  }
+
+  /** Lets go of these notices, and only these: one said meanwhile stays. */
+  dropTelegramNotices(threadId: string, ids: readonly string[]) {
+    const found = this.taskByThread(threadId);
+    if (!found?.task.telegramNotices?.length || !ids.length) return;
+    const gone = new Set(ids);
+    const left = found.task.telegramNotices.filter((notice) => !gone.has(notice.id));
+    if (left.length === found.task.telegramNotices.length) return;
+    if (left.length) found.task.telegramNotices = left;
+    else delete found.task.telegramNotices;
+    this.saveBots();
+  }
+
   taskByThread(threadId: string): { bot: BotRecord; task: TaskRecord } | null {
     for (const bot of this.bots) {
       const task = bot.tasks.find((t) => t.id === threadId);
@@ -1537,11 +1586,15 @@ export class Store {
   }
 
   /** Closing a lane deletes it and its transcript. General, the first
-   * lane, is never closed; it is cleared instead. */
-  deleteTask(botId: string, taskId: string): "ok" | "busy" | "missing" | "general" {
+   * lane, is never closed; it is cleared instead. Nor is the team lane:
+   * it is everyone's on the agent's list, not the owner's alone, and once
+   * closed the next person to open Team would start a new one with none
+   * of what was said in it (GitHub 567). */
+  deleteTask(botId: string, taskId: string): "ok" | "busy" | "missing" | "general" | "team" {
     const bot = this.bot(botId);
     const task = bot?.tasks.find((t) => t.id === taskId);
     if (!bot || !task) return "missing";
+    if (task.team) return "team";
     if (task.busy) return "busy";
     if (task === bot.tasks[0]) return "general";
 
@@ -1567,7 +1620,10 @@ export class Store {
     const task = bot.tasks[index];
     if (task.busy) return "busy";
 
-    bot.tasks[index] = { id: task.id, title: task.title, resumeCursors: {}, createdAt: Date.now() };
+    // A cleared team lane is still the team's: without its mark the owner
+    // would keep an empty lane called Team, and the next person to open
+    // Team would be given a new one beside it.
+    bot.tasks[index] = { id: task.id, title: task.title, resumeCursors: {}, createdAt: Date.now(), ...(task.team ? { team: true } : {}) };
     this.dropTranscript(task.id);
     bot.unread = bot.tasks.some(({ unread }) => unread);
     this.saveBots();

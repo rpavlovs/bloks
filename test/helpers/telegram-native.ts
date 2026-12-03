@@ -14,6 +14,8 @@ import { startHarness } from "./server.ts";
 
 export const CHAT = 10101;
 export const STRANGER = 20202;
+/** What a photo getFile hands over holds: enough of a PNG to be one. */
+const PHOTO = Buffer.from("89504e470d0a1a0a0000000d4948445200000001000000010806000000", "hex");
 const preload = new URL("./telegram-fetch.mjs", import.meta.url).href;
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -32,13 +34,19 @@ interface Call { method: string; body: any; at: number; token: string }
 /** Telegram, as far as this bot ever sees it. Files arrive as forms and
  * are kept as what they were called, what they said they were and how
  * big they were. */
-async function telegramStub(t: TestContext) {
-  const state = { updates: [] as any[], next: 1, calls: [] as Call[], messageId: 100, holdToken: "", heldPolls: [] as Array<() => void>, pollTokens: [] as string[], getMeReplies: new Map<string, { status?: number; body: unknown }>(), holdDelete: false, deleteReleases: [] as Array<() => void>, deleted: [] as Array<{ id: number; at: number }> };
+export async function telegramStub(t: TestContext) {
+  const state = { updates: [] as any[], next: 1, calls: [] as Call[], messageId: 100, holdToken: "", heldPolls: [] as Array<() => void>, pollTokens: [] as string[], getMeReplies: new Map<string, { status?: number; body: unknown }>(), holdDelete: false, deleteReleases: [] as Array<() => void>, deleted: [] as Array<{ id: number; at: number }>,
+    /** How Telegram answers one send: held until a test releases it, the
+     * connection dropped once the message arrived (an unknown result),
+     * refused outright, or a success with no receipt in it (bare). */
+    answer: undefined as ((call: Call) => "hold" | "drop" | "refuse" | "bare" | undefined) | undefined, heldReplies: [] as Array<() => void> };
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", async () => {
       const raw = Buffer.concat(chunks);
+      // the bytes of a file getFile handed over
+      if (req.url!.startsWith("/file/")) return void res.end(PHOTO);
       const method = req.url!.split("/").pop()!;
       const token = req.url!.split("/")[1].slice(3);
       const type = String(req.headers["content-type"] ?? "");
@@ -58,6 +66,8 @@ async function telegramStub(t: TestContext) {
         return void setTimeout(finish, 30);
       }
       if (method !== "sendChatAction") state.calls.push({ method, body, at: Date.now(), token });
+      // a photo whose id says it can be had; any other is not handed over
+      if (method === "getFile" && String(body.file_id).startsWith("ok-")) return reply({ file_id: body.file_id, file_path: `photos/${body.file_id}.png`, file_size: PHOTO.length });
       if (method === "getMe") {
         const override = state.getMeReplies.get(token);
         if (override) {
@@ -69,7 +79,16 @@ async function telegramStub(t: TestContext) {
       }
       if (["sendMessage", "sendRichMessage", "sendPhoto", "sendDocument"].includes(method)) {
         const id = ++state.messageId;
-        return reply({ message_id: id });
+        const sent = { message_id: id, chat: { id: body.chat_id, type: "private" }, from: { id: Number(token.split(":")[0]), is_bot: true } };
+        const how = state.answer?.(state.calls.at(-1)!);
+        if (how === "drop") return void req.socket.destroy();
+        if (how === "refuse") {
+          res.statusCode = 400;
+          return res.end(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: synthetic refusal" }));
+        }
+        if (how === "hold") return void state.heldReplies.push(() => reply(sent));
+        if (how === "bare") return res.end("{}");
+        return reply(sent);
       }
       if (method === "deleteMessage") {
         const finish = () => { state.deleted.push({ id: body.message_id, at: Date.now() }); reply(true); };
@@ -80,12 +99,12 @@ async function telegramStub(t: TestContext) {
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => { state.deleteReleases.forEach((f) => f()); server.closeAllConnections(); server.close(); });
+  t.after(() => { state.deleteReleases.forEach((f) => f()); state.heldReplies.forEach((f) => f()); server.closeAllConnections(); server.close(); });
   return {
     state,
     url: `http://127.0.0.1:${(server.address() as any).port}`,
-    say(text: string, token = "12345:TEST_ONLY_TOKEN", chatId = CHAT, replyTo?: unknown) {
-      state.updates.push({ _token: token, update_id: state.next++, message: { message_id: state.next, chat: { id: chatId, type: "private" }, from: { id: chatId, is_bot: false, first_name: chatId === CHAT ? "Sam" : "Lee" }, text, ...(replyTo ? { reply_to_message: replyTo } : {}) } });
+    say(text: string, token = "12345:TEST_ONLY_TOKEN", chatId = CHAT, replyTo?: unknown, entities?: Array<{ type: string; offset: number; length: number }>) {
+      state.updates.push({ _token: token, update_id: state.next++, message: { message_id: state.next, chat: { id: chatId, type: "private" }, from: { id: chatId, is_bot: false, first_name: chatId === CHAT ? "Sam" : "Lee" }, text, ...(replyTo ? { reply_to_message: replyTo } : {}), ...(entities ? { entities } : {}) } });
     },
     press(messageId: number, data: string, over: { chat?: number; from?: number } = {}) {
       state.updates.push({
@@ -159,7 +178,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     if (rapid === "RAPID_INPUT") writeFileSync(join(deliverables(), "rapid.txt"), "rapid request work");
     const receipt = rapid === "RAPID_REFUSE" ? { id: m.id, error: { code: -32000, message: "fixture cannot steer" } } : { id: m.id, result: { turnId: turn } };
     const frames = [receipt];
-    if (rapid !== "RAPID_EMPTY") frames.push({ method: "item/completed", params: { threadId: thread, turnId: turn, item: { type: "agentMessage", id: "rapid-final", text: rapid === "RAPID_REFUSE" ? "EARLIER RESULT" : "RAPID FINAL" } } });
+    if (rapid !== "RAPID_EMPTY") frames.push({ method: "item/completed", params: { threadId: thread, turnId: turn, item: { type: "agentMessage", id: "rapid-final", text: rapid === "RAPID_REFUSE" ? "EARLIER RESULT" : existsSync(root + "/rapid-answer.json") ? JSON.parse(readFileSync(root + "/rapid-answer.json", "utf8")) : "RAPID FINAL" } } });
     frames.push({ method: "turn/completed", params: { threadId: thread, turn: { id: turn, status: "completed" } } });
     // One atomic pipe write: the receipt and completion precede the
     // awaiting caller's microtask that saves its accepted input row.
@@ -170,6 +189,19 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
   if (m.method === "turn/steer" && existsSync(root + "/scope-force-queue")) return out({ id: m.id, error: { code: -32600, message: "no active turn to steer" } });
   if (m.method === "turn/steer") return reply({ turnId: turn });
   if (m.method !== "turn/start") return reply();
+  if (JSON.stringify(m.params.input).includes("START_REFUSED")) return out({ id: m.id, error: { code: -32000, message: "fixture cannot start this turn" } });
+  if (JSON.stringify(m.params.input).includes("OPENUI_IMMEDIATE")) {
+    turn = "work-" + process.pid;
+    const item = (id, text) => ({ method: "item/completed", params: { threadId: thread, turnId: turn, item: { type: "agentMessage", id, text } } });
+    const frames = [{ id: m.id, result: { turn: { id: turn } } }, { method: "turn/started", params: { threadId: thread, turn: { id: turn } } }];
+    if (existsSync(root + "/openui-earlier.json")) frames.push(item("immediate-earlier", JSON.parse(readFileSync(root + "/openui-earlier.json", "utf8"))));
+    frames.push(item("answer", JSON.parse(readFileSync(root + "/openui-answer.json", "utf8"))));
+    frames.push({ method: "turn/completed", params: { threadId: thread, turn: { id: turn, status: "completed" } } });
+    // One atomic pipe write: the receipt, the answer and the end arrive
+    // together, the earliest a turn can end.
+    process.stdout.write(frames.map(frame => JSON.stringify(frame)).join("\\n") + "\\n");
+    return;
+  }
   turn = "work-" + process.pid; reply({ turn: { id: turn } });
   out({ method: "turn/started", params: { threadId: thread, turn: { id: turn } } });
   const text = m.params.input.filter((i) => i.type === "text").map((i) => i.text).join("");
@@ -179,8 +211,26 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     await nap(21_500);
     return finish("**Before**\\n\\n| Item | Price | Note |\\n| --- | --- | --- |\\n| [Sample A](https://example.com/a-(b)) | **12** | |\\n\\n- After");
   }
+  if (text.includes("OPENUI_EMPTY")) return finish(null);
+  if (text.includes("OPENUI_FALLBACK")) return finish(null, "rate limit exceeded");
+  if (text.includes("OPENUI_FAILED")) {
+    say("failed-ui", JSON.parse(readFileSync(root + "/openui-answer.json", "utf8")));
+    return finish(null, "tool_stalled");
+  }
+  if (text.includes("OPENUI_SAMPLE")) {
+    writeFileSync(root + "/openui-started", "1");
+    if (existsSync(root + "/openui-progress")) {
+      say("openui-note", "Checking the sample.");
+      tool("openui-tool", "sample-check");
+      await nap(21_500);
+    }
+    if (existsSync(root + "/openui-hold")) {
+      for (let i = 0; i < 3000 && !existsSync(root + "/openui-release"); i++) await nap(20);
+    }
+    return finish(JSON.parse(readFileSync(root + "/openui-answer.json", "utf8")));
+  }
   if (text.includes("DELIVERY_BARRIER")) return finish("DELIVERY DONE");
-  if (text.includes("RAPID_REFUSE")) return finish("QUEUED RESULT");
+  if (text.includes("RAPID_REFUSE")) return finish(existsSync(root + "/rapid-queued-answer.json") ? JSON.parse(readFileSync(root + "/rapid-queued-answer.json", "utf8")) : "QUEUED RESULT");
   if (text.includes("TIMEOUT_")) {
     if (text.includes("TIMEOUT_RETRY") && !existsSync(root + "/timeout-retried")) {
       writeFileSync(root + "/timeout-retried", "1");
@@ -208,6 +258,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     }
     for (let i = 0; i < 3000 && !existsSync(root + "/timeout-release"); i++) await nap(20);
     if (text.includes("TIMEOUT_EMPTY")) return finish(null);
+    if (text.includes("TIMEOUT_RETRY") && existsSync(root + "/retry-ui.json")) return finish(JSON.parse(readFileSync(root + "/retry-ui.json", "utf8")));
     return finish("REQUEST RESULT");
   }
   if (text.includes("CTX_HOLD")) { writeFileSync(root+"/ctx-started","1"); for(let i=0;i<1000&&!existsSync(root+"/ctx-release");i++)await nap(20);return finish("CTX DONE"); }
@@ -314,6 +365,16 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     for (let i = 1; i <= 7; i++) { writeFileSync(join(dir, "part-" + i + ".txt"), "part " + i); await nap(15); }
     return finish("Seven parts.");
   }
+  // forty files over Telegram's 50 MB, sparse, each with a long name:
+  // too many to name in one message
+  if (text.includes("BIGBATCH")) {
+    const dir = deliverables();
+    for (let i = 1; i <= 40; i++) {
+      const file = join(dir, "a-long-file-name-".repeat(6) + i + ".mov");
+      writeFileSync(file, ""); truncateSync(file, 51 * 1024 * 1024);
+    }
+    return finish("A big batch.");
+  }
   if (text.includes("HOLD_UNPAIR")) {
     writeFileSync(root + "/unpair-started", "1");
     for (let i = 0; i < 1000 && !existsSync(root + "/unpair-release"); i++) await nap(20);
@@ -365,13 +426,21 @@ function fakeClaude(root: string): string {
   const cli = join(root, "fake-claude.mjs");
   writeFileSync(cli, `#!${process.execPath}
 import { createConnection } from "node:net";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
+const root = ${JSON.stringify(root)};
 if (args[0] === "--version") { console.log("2.1.299 (Claude Code)"); process.exit(0); }
 if (args[0] === "auth") { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
 const out = (frame) => console.log(JSON.stringify(frame));
 process.stdin.once("data", async (input) => {
   out({ type: "system", subtype: "init", session_id: "sess-native", model: "claude-sonnet-5" });
+  if (String(input).includes("OPENUI_FALLBACK")) {
+    const text = JSON.parse(readFileSync(root + "/fallback-ui.json", "utf8"));
+    writeFileSync(root + "/fallback-started", "1");
+    out({ type: "assistant", message: { content: [{ type: "text", text }] } });
+    out({ type: "result", subtype: "success", is_error: false, num_turns: 1, duration_api_ms: 100, total_cost_usd: 0, session_id: "sess-native", result: text });
+    return setTimeout(() => process.exit(0), 50);
+  }
   if (String(input).includes("CLAUDE_THINKING")) {
     out({ type: "system", subtype: "thinking_tokens", estimated_tokens: 32, text: "PRIVATE_THINKING" });
     out({ type: "assistant", message: { content: [{ type: "thinking", thinking: "PRIVATE_THINKING" }, { type: "text", text: "A visible note." }] } });

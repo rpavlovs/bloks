@@ -62,6 +62,7 @@ import { toast } from "@/components/ui/toast";
 import { openJoinDialog, workspaceFrame } from "@/lib/members";
 import { loadPlan } from "@/lib/planClient";
 import { browserHome, noteBrowserState, revealBrowser } from "@/lib/appBrowser";
+import { dock, DOCK_PANELS, type DockAsk, type DockPanel } from "@/lib/dock";
 import { formatDate, t } from "../lib/i18n.ts";
 
 export * from "./reducer";
@@ -267,10 +268,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const bot = stateRef.current.bots.find((b) => b.id === action.botId);
           const typedIn = bot ? (bot.activeTaskId ?? bot.threadId) : undefined;
           const taskId = bot ? typedLane(bot) : undefined;
+          const instructionEpoch = stateRef.current.config?.speech?.instructionEpoch;
           // kept with the conversation it was typed in (the composer's key)
           // until it has gone, which on a hosted workspace that is asleep
           // is once it wakes (src/lib/waking.ts)
-          sendHeld(`${action.botId}:${typedIn}`, action.text, () => sendMessage(api, { ...action, taskId }), {
+          sendHeld(`${action.botId}:${typedIn}`, action.text, () => sendMessage(api, { ...action, taskId, instructionEpoch }), {
             after: bot?.messages[bot.messages.length - 1]?.id ?? null,
           }).then(
             (r) => {
@@ -1135,6 +1137,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           // an agent started browsing in the server's own browser
           revealBrowser();
           break;
+        case "dock.show":
+          // an agent's `bloks dock show`, for the conversation it answers;
+          // the dock decides whether it shows (src/lib/dock.ts, mayShow)
+          if (typeof frame.botId === "string" && typeof frame.threadId === "string" && DOCK_PANELS.includes(frame.panel as DockPanel)) {
+            dock.ask({ botId: frame.botId, threadId: frame.threadId, panel: frame.panel as DockPanel, ...(frame.target && typeof frame.target === "object" ? { target: frame.target as DockAsk["target"] } : {}) });
+          }
+          break;
         case "blok":
           rawDispatch({ type: "blokPatched", blok: frame.blok });
           break;
@@ -1195,6 +1204,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           api("/api/instances")
             .then(({ instances }) => rawDispatch({ type: "instances", instances }))
             .catch(() => {});
+          break;
+        case "hearing.instruction-epoch":
+          if (typeof frame.instructionEpoch === "string") rawDispatch({ type: "hearingInstructionEpoch", epoch: frame.instructionEpoch });
           break;
       }
     };

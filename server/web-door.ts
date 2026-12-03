@@ -91,11 +91,18 @@ export type WebCaller =
   | { kind: "member"; personId: string; session: signIns.WebSession };
 
 const callers = new WeakMap<IncomingMessage, WebCaller>();
+const callerChecks = new WeakMap<WebCaller, () => boolean>();
 
 /** Who a request through the web door is, for the server's own checks;
  * null for every request that did not come through it signed in. */
 export function webCallerFor(req: IncomingMessage): WebCaller | null {
   return callers.get(req) ?? null;
+}
+
+/** Whether the same authenticated browser session still has the same
+ * identity and owner/member access. */
+export function webCallerCurrent(caller: WebCaller): boolean {
+  return callerChecks.get(caller)?.() === true;
 }
 
 /** The caller as the server's device checks take one: a browser, the
@@ -520,6 +527,10 @@ export function startWebDoor(settings: WebDoorSettings, deps: WebDoorDeps): { se
   function apiRoute(req: IncomingMessage, res: ServerResponse, method: string, path: string) {
     const unsafe = method !== "GET" && method !== "HEAD";
     if (!sameOrigin(req, unsafe)) return json(res, 403, { error: "cross-origin requests are not allowed" });
+    if (method === "PUT" && path === "/api/speech/hearing-key" &&
+        (req.headers.authorization !== undefined || req.headers["x-bloks-local"] !== undefined)) {
+      return json(res, 403, { error: "Use only your signed-in browser to approve this source." });
+    }
     // a session cookie is the only credential here (see the top of the file)
     delete req.headers.authorization;
     const session = sessionOf(req);
@@ -528,6 +539,12 @@ export function startWebDoor(settings: WebDoorSettings, deps: WebDoorDeps): { se
       if (method === "GET" && path === "/api/health") return json(res, 200, { app: "bloks", door: "web", signedIn: false });
       return json(res, 401, { code: "signin", error: "Sign in first." });
     }
+    const admitted = { hash: caller.session.hash, issuer: caller.session.issuer, subject: caller.session.subject, personId: caller.session.personId, createdAt: caller.session.createdAt, kind: caller.kind };
+    callerChecks.set(caller, () => {
+      const current = signIns.currentSession(admitted.hash);
+      if (!current || current.issuer !== admitted.issuer || current.subject !== admitted.subject || current.personId !== admitted.personId || current.createdAt !== admitted.createdAt) return false;
+      return callerOf(current)?.kind === admitted.kind;
+    });
     callers.set(req, caller);
     deps.handle(req, res);
   }

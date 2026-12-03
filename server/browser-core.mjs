@@ -127,6 +127,12 @@ export function refusedNavigation(url, { ownPorts = [] } = {}) {
   return null;
 }
 
+/** Whether `url` is a browser extension's own page: never a tab's to
+ * show an agent, whatever brought the tab there. */
+export function isExtensionPage(url) {
+  return /^chrome-extension:/i.test(String(url ?? "").trim());
+}
+
 /** A host as the site lists write it: lower case, no port, no www. */
 export function hostOf(url) {
   try {
@@ -610,6 +616,15 @@ async function afterDialog(tab, words) {
 export const AGENT_IDLE_MS = 45_000;
 
 /**
+ * A tab's icon as the panel may show it: an image already read by the
+ * browser itself and passed as data, small, of an image type. Never an
+ * address, which a phone or the web app would then fetch from the site.
+ */
+export function shownIcon(icon) {
+  return typeof icon === "string" && icon.length <= 32_768 && /^data:image\/(png|x-icon|vnd\.microsoft\.icon|gif|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(icon);
+}
+
+/**
  * One workspace's browser: its tabs, who drives which, and who has the
  * wheel right now. The tabs themselves are made by `makeTab` (a
  * WebContentsView in the app, a page of the server's Chrome, a fake in
@@ -659,6 +674,7 @@ export class AppBrowser {
         canGoBack: Boolean(tab.canGoBack?.()),
         canGoForward: Boolean(tab.canGoForward?.()),
         by: tab.by,
+        ...(shownIcon(tab.favicon?.()) ? { favicon: tab.favicon() } : {}),
         ...(tab.dialog
           ? {
               dialog: {
@@ -984,6 +1000,7 @@ export class AppBrowser {
     const tab = this.tab(id);
     if (!tab) return { error: "closed" };
     if (tab.dialog) return { tab: tab.id, url: tab.url(), title: tab.title(), error: "dialog" };
+    if (isExtensionPage(tab.url())) return { tab: tab.id, url: tab.url(), title: tab.title(), error: "unreadable" };
     let timer;
     const late = new Promise((resolve) => {
       timer = setTimeout(() => resolve(null), waitMs);
@@ -1059,6 +1076,9 @@ export class AppBrowser {
       }
     }
     if (!tab) return { error: "no page is open. Use open with an address first." };
+    // an extension's own page is the owner's (its popup, its options), and
+    // never one an agent reads or works, should one ever show in a tab
+    if (isExtensionPage(tab.url())) return { error: "this tab shows a browser extension's own page, which agents do not read or use. Open a web page instead.", tab: tab.id };
     if (tab.dialog && command.action !== "dialog") {
       // A page waiting on its dialog does nothing else until it has an
       // answer, and every call to it would only wait: the agent hears

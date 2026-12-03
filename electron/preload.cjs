@@ -143,6 +143,8 @@ contextBridge.exposeInMainWorld("bloks", {
   quickOpenMain: () => ipcRenderer.invoke("quick:open-main"),
   // an agent's terminal in a window of its own (electron/terminal-window.mjs)
   terminalWindow: (botId) => ipcRenderer.invoke("terminal:window", botId),
+  // a panel of the side dock in a window of its own (electron/dock-window.mjs)
+  dockWindow: (target) => ipcRenderer.invoke("dock:window", target),
   // the Bloks browser beside the chat (electron/app-browser.mjs): where
   // its panel is, what the person does in it, and what it is showing
   browserState: () => ipcRenderer.invoke("browser:state"),
@@ -158,6 +160,9 @@ contextBridge.exposeInMainWorld("bloks", {
     add: (path) => ipcRenderer.invoke("browser-extensions:add", path),
     setEnabled: (slug, enabled) => ipcRenderer.invoke("browser-extensions:set-enabled", slug, enabled),
     remove: (slug) => ipcRenderer.invoke("browser-extensions:remove", slug),
+    // its popup or options page, in a window of its own: `anchor` is the
+    // button it was opened from, for the popup to sit under
+    open: (slug, page, anchor) => ipcRenderer.invoke("browser-extensions:open", slug, page, anchor),
   },
   onQuickOpened: subscription("quick:opened"),
   onNotifyActivate: subscription("notify:activate"),
