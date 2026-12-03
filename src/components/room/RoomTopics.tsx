@@ -2,15 +2,20 @@
 //
 //   TopicBar        under the room's header: the main stream and each open
 //                   topic, with its mark, and a way to open a new one for
-//                   whoever may. Closed topics wait behind a count.
+//                   whoever may. Topics with a category sit in its folder,
+//                   which folds to one chip with a count and the loudest
+//                   mark inside. Closed topics wait behind a count.
 //   NewTopicDialog  a title, a category, which agents work in it, and the
 //                   folder and branch its work belongs in.
 //   TopicPanel      a topic's context in the side dock: what it is for, who
 //                   works in it, where its work goes, the files and pages
-//                   it has touched, and closing or reopening it.
+//                   it has touched, and closing or reopening it. On the
+//                   main stream, the owner's switch that lets the room's
+//                   lead move people's messages into topics.
 import { useState } from "react";
-import { Check, FileText, Folder, GitBranch, Globe, Lock, MessagesSquare, Plus } from "@/components/icons";
+import { Check, ChevronRight, FileText, Folder, GitBranch, Globe, Lock, MessagesSquare, Plus } from "@/components/icons";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { AgentAvatar } from "@/components/Avatar";
@@ -20,7 +25,7 @@ import { formatList, t } from "@/lib/i18n";
 import { stamp } from "@/lib/when";
 import { fileBase } from "@/lib/sharedFile";
 import { hostLabel } from "@/lib/appBrowser";
-import { topicFiles, topicLinks, type RoomTopic, type TopicState } from "@/lib/roomTopics";
+import { topicFiles, topicFolders, topicLinks, type RoomTopic, type TopicState } from "@/lib/roomTopics";
 
 /** A topic's mark: blue while an agent works in it, amber while something
  * in it waits for a person, a hollow ring when open and quiet, nothing
@@ -57,9 +62,12 @@ export function TopicBar({
   onNew: () => void;
 }) {
   const [showClosed, setShowClosed] = useState(false);
+  // folders the person folded (true) or opened (false), by category
+  const [folded, setFolded] = useState<Record<string, boolean>>({});
   const open = topics.filter((tp) => tp.status === "open");
   const closed = topics.filter((tp) => tp.status === "closed");
   const shown = showClosed ? [...open, ...closed] : [...open, ...closed.filter((tp) => tp.id === current)];
+  const folders = topicFolders(shown, states, current, folded);
   const chip = (selected: boolean) =>
     cn(
       "flex h-7 max-w-[220px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-body outline-none transition-colors duration-150",
@@ -71,20 +79,46 @@ export function TopicBar({
         <MessagesSquare size={13} className="shrink-0" aria-hidden />
         {t("roomTopics.main")}
       </button>
-      {shown.map((topic) => (
-        <button
-          key={topic.id}
-          type="button"
-          role="tab"
-          aria-selected={current === topic.id}
-          onClick={() => onPick(topic.id)}
-          title={[topic.title, topic.category, t("roomTopics.messages", { count: counts.get(topic.id) ?? 0 })].filter(Boolean).join("\n")}
-          className={cn(chip(current === topic.id), topic.status === "closed" && "opacity-70")}
-        >
-          <TopicMark state={states.get(topic.id) ?? "idle"} />
-          <span className="truncate">{topic.title}</span>
-        </button>
-      ))}
+      {folders.map((folder) => {
+        const tabs = folder.open
+          ? folder.topics.map((topic) => (
+              <button
+                key={topic.id}
+                type="button"
+                role="tab"
+                aria-selected={current === topic.id}
+                onClick={() => onPick(topic.id)}
+                title={[topic.title, topic.category, t("roomTopics.messages", { count: counts.get(topic.id) ?? 0 })].filter(Boolean).join("\n")}
+                className={cn(chip(current === topic.id), topic.status === "closed" && "opacity-70")}
+              >
+                <TopicMark state={states.get(topic.id) ?? "idle"} />
+                <span className="truncate">{topic.title}</span>
+              </button>
+            ))
+          : [];
+        if (folder.category === null) return tabs;
+        const category = folder.category;
+        return [
+          <button
+            key={`folder:${category}`}
+            type="button"
+            aria-expanded={folder.open}
+            onClick={() => setFolded((was) => ({ ...was, [category]: folder.open }))}
+            title={t(folder.open ? "roomTopics.folder.fold" : "roomTopics.folder.unfold", { category, count: folder.topics.length })}
+            className={cn(
+              "flex h-7 max-w-[200px] shrink-0 items-center gap-1.5 rounded-full px-2 text-body outline-none transition-colors duration-150 hover:bg-accent/60 hover:text-foreground",
+              folder.open ? "text-muted-foreground" : "bg-muted/60 text-foreground",
+            )}
+          >
+            <ChevronRight size={12} aria-hidden className={cn("shrink-0 transition-transform duration-150", folder.open && "rotate-90")} />
+            <Folder size={13} aria-hidden className="shrink-0" />
+            <span className="truncate">{category}</span>
+            <span className="shrink-0 tabular-nums text-small text-muted-foreground">{folder.topics.length}</span>
+            {!folder.open && (folder.mark === "working" || folder.mark === "waiting") && <TopicMark state={folder.mark} />}
+          </button>,
+          ...tabs,
+        ];
+      })}
       {closed.length > 0 && (
         <button
           type="button"
@@ -233,6 +267,7 @@ export function TopicPanel({
   count,
   canClose,
   canEdit,
+  lead,
   creatorName,
   onEdit,
   onOpenDoc,
@@ -246,6 +281,8 @@ export function TopicPanel({
   count: number;
   canClose: boolean;
   canEdit: boolean;
+  /** The room's lead, who routes work into topics when allowed. */
+  lead: Bot | null;
   creatorName: (by: string) => string;
   onEdit: () => void;
   onOpenDoc: (doc: { botId: string; name: string; mime: string; size: number }) => void;
@@ -260,6 +297,7 @@ export function TopicPanel({
         </div>
         <p className="text-ui font-medium text-foreground">{t("roomTopics.panel.none")}</p>
         <p className="max-w-[36ch] text-pretty text-body text-muted-foreground">{t("roomTopics.panel.noneHint")}</p>
+        {canEdit && lead && <RoutingSwitch blok={blok} lead={lead} />}
       </div>
     );
   }
@@ -330,6 +368,7 @@ export function TopicPanel({
             </p>
           )}
           <p className="mt-1.5 text-small text-muted-foreground">{t("roomTopics.panel.whereHint")}</p>
+          {topic.folder && <p className="mt-1 text-pretty text-small text-muted-foreground">{t("roomTopics.panel.folderHeld")}</p>}
         </div>
       )}
       <div className={section}>
@@ -387,5 +426,33 @@ export function TopicPanel({
         </p>
       )}
     </div>
+  );
+}
+
+/**
+ * The owner's switch for the room's lead routing work: with it on, the
+ * lead may move a person's message from the main stream into an open
+ * topic, or into one it opens for it, and the move is said in the stream.
+ * The server holds the rule (PATCH /api/bloks/:id, leadRoutes).
+ */
+function RoutingSwitch({ blok, lead }: { blok: Blok; lead: Bot }) {
+  const [error, setError] = useState<string | null>(null);
+  const on = blok.leadRoutes === true;
+  return (
+    <label htmlFor={`routes-${blok.id}`} className="mt-5 flex w-full max-w-[340px] items-start gap-3 rounded-xl border bg-card px-3.5 py-3 text-left">
+      <span className="min-w-0 flex-1">
+        <span className="block text-body font-medium text-foreground">{t("roomTopics.routing.label", { name: lead.name })}</span>
+        <span className="mt-0.5 block text-pretty text-small leading-relaxed text-muted-foreground">{t("roomTopics.routing.line", { name: lead.name })}</span>
+        {error && <span role="alert" className="mt-1 block text-small text-destructive">{error}</span>}
+      </span>
+      <Switch
+        id={`routes-${blok.id}`}
+        checked={on}
+        onCheckedChange={(next) => {
+          setError(null);
+          api(`/api/bloks/${blok.id}`, { method: "PATCH", body: JSON.stringify({ leadRoutes: next }) }).catch((e: Error) => setError(e.message));
+        }}
+      />
+    </label>
   );
 }

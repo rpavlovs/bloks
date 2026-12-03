@@ -360,7 +360,7 @@ export function diskSource(dataDir: string, home: string = homedir()): ExportSou
 export type Completeness = "complete" | "partial" | "missing" | "none";
 
 const ENGINE_NAMES = new Map<string, string>([...PROVIDER_SPECS, CREDITS_SPEC, ...CLI_PROVIDERS].map((spec) => [spec.kind, spec.name]));
-const ACP_KINDS = new Set(["opencode", "commandcode", "devin", "grokCli", "cursor", "cline", "geminiCli", "pi"]);
+const ACP_KINDS = new Set(["opencode", "commandcode", "devin", "grokCli", "cursor", "cline", "geminiCli", "pi", "antigravity"]);
 
 export function engineName(kind: string): string {
   return ENGINE_NAMES.get(kind) ?? kind;
@@ -799,7 +799,7 @@ const OTHERS_VIA = new Set(["email", "whatsapp", "slack", "discord"]);
 /** Said to the agent and part of the conversation. */
 const said = (m: Message) => m.role === "user" && m.kind === "text" && !m.queued && !m.unsent && !dismissedPreparation(m);
 /** The owner's own words, typed here or from their own Telegram or Signal. */
-const ownWords = (m: Message) => said(m) && !m.agent && !m.via && !othersWords(m);
+const ownWords = (m: Message) => said(m) && !m.agent && !m.selfSent && !m.via && !othersWords(m);
 function othersWords(m: Message): boolean {
   if (m.role !== "user") return false;
   if (m.author && m.author !== "owner") return true;

@@ -17,16 +17,18 @@
 // broken. Input goes back as a POST per keystroke burst, which is more
 // requests than a socket would take and exactly as many round trips, over
 // loopback to this same machine.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal as Xterm, type ITheme } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { ArrowDown, Minimize2, Plus, X } from "@/components/icons";
+import { ArrowDown, Bot, Minimize2, Plus, X } from "@/components/icons";
 import { confirm } from "@/components/ui/confirm";
 import { toast } from "@/components/ui/toast";
 import { HeaderButton, LayoutMenu, MoreMenu } from "@/components/terminal/TerminalMenus";
+import { createPortal } from "react-dom";
+import { useDockActions } from "@/lib/dockActions";
 import { useTheme } from "@/lib/theme";
 import { cn } from "@/lib/cn";
 import { chordLabel, platformOf } from "@/lib/shortcuts";
@@ -322,6 +324,16 @@ function TerminalView({
       // keeps its size and its screen, and showing it moves nothing
       className={cn("absolute inset-0 flex flex-col", !visible && "invisible")}
     >
+      {/* an agent's own tab says so above its screen, and what it runs:
+          the agent reads back what is printed here, typing included */}
+      {info?.agent && (
+        <div className="flex shrink-0 items-center gap-1.5 border-b bg-brand-soft/60 px-3 py-1 text-caption text-muted-foreground">
+          <Bot size={12} className="shrink-0 text-brand-ink" aria-hidden />
+          <span className="min-w-0 truncate" title={info.agent.command}>
+            {t("terminal.agentTab", { name: info.agent.name, command: info.agent.command })}
+          </span>
+        </div>
+      )}
       {/* The host is what xterm measures to decide how many columns fit,
           so it carries no padding of its own: see .term-host in
           styles.css, where the room goes inside the terminal instead.
@@ -393,6 +405,47 @@ const OPEN_TAB = "*";
 
 /** The tab you had open for each agent, for as long as the app is. */
 const lastActive = new Map<string, string>();
+/** Panels to tell when a tab is asked for from outside them. */
+const tabAsks = new Set<(botId: string, id: string) => void>();
+
+// What an open panel's tabs are, for the side dock to draw each as a tab
+// of its own (dock/SideDock.tsx, flat), and how it closes and adds one.
+interface PanelTabs {
+  tabs: readonly TerminalInfo[];
+  current: string | null;
+  close: (id: string) => void;
+  add: () => void;
+}
+const panelTabs = new Map<string, PanelTabs>();
+const tabListeners = new Set<() => void>();
+const noTabs: PanelTabs | null = null;
+const NO_TABS: readonly TerminalInfo[] = [];
+function publishTabs(botId: string, tabs: PanelTabs | null) {
+  if (tabs) panelTabs.set(botId, tabs);
+  else panelTabs.delete(botId);
+  for (const l of tabListeners) l();
+}
+
+/** One agent's terminal tabs as its open panel has them, or null while
+ * no panel is drawn. */
+export function useTerminalTabs(botId: string): PanelTabs | null {
+  return useSyncExternalStore(
+    (l) => {
+      tabListeners.add(l);
+      return () => void tabListeners.delete(l);
+    },
+    () => panelTabs.get(botId) ?? noTabs,
+    () => noTabs,
+  );
+}
+
+/** One of an agent's tabs brought to the front, by an agent's `bloks dock
+ * show terminal <tab>`: the open panel switches to it, and a panel opened
+ * later starts on it. Never takes the keyboard. */
+export function showTerminalTab(botId: string, id: string) {
+  lastActive.set(botId, id);
+  for (const ask of tabAsks) ask(botId, id);
+}
 
 export type TerminalMode = "docked" | "fill" | "window";
 
@@ -411,6 +464,7 @@ export function TerminalPanel({
   onPopOut,
   askNew = 0,
   focusNonce = 0,
+  flat = false,
 }: {
   botId: string;
   botName: string;
@@ -422,6 +476,9 @@ export function TerminalPanel({
   askNew?: number;
   /** Bumped to put the keyboard in the open tab, after the panel moved. */
   focusNonce?: number;
+  /** In the side dock, whose strip draws each shell as a tab of its own:
+   * no strip here, only the menu, floating over the screen. */
+  flat?: boolean;
 }) {
   const { list, lost, register } = useTerminalStream(botId);
   const [layout, setLayout] = useTerminalLayout();
@@ -466,6 +523,13 @@ export function TerminalPanel({
     wantsFocus.current = null;
     handle.focus();
   }, [focusTick, current?.id]);
+
+  // a tab asked for from outside (showTerminalTab)
+  useEffect(() => {
+    const ask = (forBot: string, id: string) => forBot === botId && setActiveState(id);
+    tabAsks.add(ask);
+    return () => void tabAsks.delete(ask);
+  }, [botId]);
 
   // A different agent is a different set of tabs.
   useEffect(() => {
@@ -616,6 +680,18 @@ export function TerminalPanel({
   // new one is added unless the panel is about to open the first anyway.
   const askedNew = useRef(0);
   const loaded = list !== null;
+  // what the dock's strip draws, while this panel is drawn
+  // published only when the tabs or the one in front change: the list
+  // the server sent, not a fresh copy of it each render, and the handlers
+  // through refs, so the dock redrawing never redraws this into a loop
+  const closeRef = useRef(closeTab);
+  closeRef.current = closeTab;
+  const newRef = useRef(newTab);
+  newRef.current = newTab;
+  useEffect(() => {
+    publishTabs(botId, { tabs: list ?? NO_TABS, current: current?.id ?? null, close: (id) => void closeRef.current(id), add: () => void newRef.current() });
+  }, [botId, list, current?.id]);
+  useEffect(() => () => publishTabs(botId, null), [botId]);
   useEffect(() => {
     if (!loaded || askNew === askedNew.current) return;
     askedNew.current = askNew;
@@ -635,6 +711,9 @@ export function TerminalPanel({
   }, [mode, current, botName]);
 
   const fill = mode === "fill";
+  // in the side panel, where its menu goes in the panel's top row; none
+  // while minimized, where the small window's header is all there is
+  const dockActions = useDockActions("terminal");
   const mac = platform === "mac";
   // Covering the whole window, the header is the window's handle, and in
   // the Mac app it starts after the traffic lights (BUTTONS in
@@ -642,6 +721,18 @@ export function TerminalPanel({
   const underLights = fill && mac && navigator.userAgent.includes("Electron");
   const stepKeys = `${chordLabel(["Mod", "Shift", "["], platform)} ${chordLabel(["Mod", "Shift", "]"], platform)}`;
 
+  const moreMenu = (
+    <MoreMenu
+      prefs={prefs}
+      onPrefs={setPrefs}
+      hasTab={Boolean(current)}
+      onClear={() => current && clear(current.id)}
+      onRestart={() => current && void restart(current.id)}
+      onRename={() => current && setRenaming(current.id)}
+      onCloseTab={() => current && void closeTab(current.id)}
+      onClosed={() => !renaming && focusTab(current?.id ?? null)}
+    />
+  );
   return (
     <div
       ref={root}
@@ -649,7 +740,7 @@ export function TerminalPanel({
       aria-label={t("terminal.regionLabel", { name: botName })}
       // where the conversation looks to tell whose ⌘⇧] it is
       data-terminal-panel={mode}
-      className="flex h-full min-h-0 w-full min-w-0 flex-col bg-card"
+      className={cn("flex h-full min-h-0 w-full min-w-0 flex-col bg-card", flat && "relative")}
     >
       <div
         className={cn(
@@ -657,9 +748,13 @@ export function TerminalPanel({
           fill && "titlebar-drag",
           underLights && "pl-[84px]",
         )}
+        // in the side panel its tabs are the panel's, and its menu sits in
+        // the panel's top row (below)
+        hidden={flat}
       >
         <div
           role="tablist"
+          hidden={flat}
           aria-label={t("terminal.terminalTabs")}
           aria-orientation="horizontal"
           className="flex min-w-0 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
@@ -701,7 +796,7 @@ export function TerminalPanel({
                   tabIndex={open ? 0 : -1}
                   onClick={() => select(tab.id)}
                   onDoubleClick={() => setRenaming(tab.id)}
-                  title={`${tab.title}\n${tab.cwd}\n${t("terminal.tabHint", { keys: stepKeys })}`}
+                  title={`${tab.title}\n${tab.agent ? `${t("terminal.agentTab", { name: tab.agent.name, command: tab.agent.command })}\n` : ""}${tab.cwd}\n${t("terminal.tabHint", { keys: stepKeys })}`}
                   className={cn(
                     "flex h-7 max-w-[176px] items-center gap-1.5 rounded-md pl-2.5 pr-7 text-body outline-none transition-colors duration-150",
                     open ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
@@ -709,6 +804,11 @@ export function TerminalPanel({
                 >
                   {tab.exitedAt && (
                     <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-muted-foreground/50" />
+                  )}
+                  {/* an agent's own tab wears its badge: it started it and
+                      reads it back, where the person's tabs are theirs */}
+                  {tab.agent && (
+                    <Bot size={12} className="shrink-0 text-brand-ink" aria-label={t("terminal.agentBadge", { name: tab.agent.name })} />
                   )}
                   <span className="truncate">{tab.title}</span>
                   {tab.exitedAt && <span className="sr-only">{t("terminal.exited")}</span>}
@@ -732,10 +832,12 @@ export function TerminalPanel({
             );
           })}
         </div>
-        <HeaderButton label={t("terminal.newTerminalTab")} onClick={() => void newTab()} disabled={!loaded || tabs.length >= MAX_TABS}>
-          <Plus size={16} />
-        </HeaderButton>
-        <div className="min-w-2 flex-1 self-stretch" />
+        {!flat && (
+          <HeaderButton label={t("terminal.newTerminalTab")} onClick={() => void newTab()} disabled={!loaded || tabs.length >= MAX_TABS}>
+            <Plus size={16} />
+          </HeaderButton>
+        )}
+        {!flat && <div className="min-w-2 flex-1 self-stretch" />}
         {current && !current.pty && (
           <span
             title={t("terminal.fullScreenProgramsWontWork")}
@@ -744,17 +846,8 @@ export function TerminalPanel({
             {t("terminal.limited")}
           </span>
         )}
-        <MoreMenu
-          prefs={prefs}
-          onPrefs={setPrefs}
-          hasTab={Boolean(current)}
-          onClear={() => current && clear(current.id)}
-          onRestart={() => current && void restart(current.id)}
-          onRename={() => current && setRenaming(current.id)}
-          onCloseTab={() => current && void closeTab(current.id)}
-          onClosed={() => !renaming && focusTab(current?.id ?? null)}
-        />
-        {mode !== "window" && (
+        {!flat && moreMenu}
+        {mode !== "window" && !flat && (
           <LayoutMenu
             layout={layout}
             onLayout={setLayout}
@@ -767,13 +860,14 @@ export function TerminalPanel({
             <Minimize2 size={15} />
           </HeaderButton>
         )}
-        {mode !== "window" && (
+        {mode !== "window" && !flat && (
           <HeaderButton label={t("terminal.hideTheTerminalItsShells")} onClick={onClose}>
             <X size={16} />
           </HeaderButton>
         )}
       </div>
 
+      {flat && dockActions && createPortal(moreMenu, dockActions)}
       {lost && (
         <div role="status" className="shrink-0 border-t bg-destructive/10 px-3 py-1.5 text-small text-destructive">
           {t("terminal.lostTheConnectionToThe")}

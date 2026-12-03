@@ -238,6 +238,9 @@ export interface Message {
    * started: shown in full, with a link to the exchange. Not sent to it. */
   afterAgent?: { peerId: string; peerName: string };
   telegramPerson?: { personId: string; name: string; requester: string; group?: { title: string } };
+  /** Written by the agent itself (its words to itself, or a job one
+   * posted), server marked: shown as the agent's, never as yours. */
+  selfSent?: true;
   /** Said on Telegram by someone the owner gave full access to this agent:
    * a turn with the agent's own tools, answered in their own chat. */
   telegramDelegate?: { personId: string; name: string; requester: string; group?: { title: string } };
@@ -402,6 +405,9 @@ export interface Message {
   replyTo?: { id?: string; author: string; excerpt: string; quote?: string };
   /** Said in one of a room's topics rather than its main stream. */
   topicId?: string;
+  /** Moved there from the main stream, and by whom ("owner", a person's
+   * id or "agent:<id>"). */
+  moved?: { by: string; at: number };
   /** artifact messages: a file the agent saved to its deliverables dir */
   artifact?: { name: string; mime: string; size: number };
   at: number;
@@ -598,6 +604,11 @@ export interface ConfigStatus {
     chatterboxUrl?: string;
     /** Who turns speech into text (src/lib/hearing.ts). */
     hearing?: HearingStatus;
+    /** An OpenAI key from the server's keys file, allowed for hearing
+     * alone: which file, and whether a key is there now. */
+    hearingKey?: { source: "file"; label: string; found: boolean };
+    /** The same, found and not yet allowed. */
+    hearingKeyOffer?: { source: "file"; label: string; id: string };
   };
   /** Shared context for every agent, not a secret, so it round-trips;
    * `name` is what the owner is called, empty until they say. */
@@ -891,6 +902,8 @@ export interface Blok {
   olderMessages?: number;
   /** Its topics, each with a thread of its own (server/room-topics.ts). */
   topics?: import("../../server/room-topics.ts").RoomTopic[];
+  /** The owner lets the lead move people's messages into topics. */
+  leadRoutes?: boolean;
 }
 
 /** A New room dialog filled in before it opens: a room's team, ready to

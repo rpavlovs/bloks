@@ -23,7 +23,7 @@
 // drive it from here.
 import { useEffect, useSyncExternalStore } from "react";
 import { formatNumber, t } from "./i18n.ts";
-import { dock, isRoomKey, placeIn, useDockCurrent, useDockState } from "./dock.ts";
+import { dock, placeIn, useDockCurrent, useDockState } from "./dock.ts";
 
 export type TabBy = { kind: "person" } | { kind: "agent"; botId: string; name: string };
 
@@ -58,6 +58,8 @@ export interface BrowserTab {
   canGoBack: boolean;
   canGoForward: boolean;
   by: TabBy;
+  /** Its icon, as data the browser read (never an address). */
+  favicon?: string;
   dialog?: BrowserDialog;
 }
 
@@ -121,7 +123,7 @@ export interface ScreenFrame {
 export type BrowserDo =
   | "navigate" | "newTab" | "closeTab" | "selectTab" | "back" | "forward" | "reload" | "stop"
   | "takeOver" | "giveBack" | "openExternal" | "openDownload" | "revealDownload" | "openDownloads"
-  | "clearDownloads" | "forgetSites" | "answerDialog";
+  | "clearDownloads" | "forgetSites" | "answerDialog" | "screenshot";
 
 // ── pure ───────────────────────────────────────────────────────────────
 
@@ -242,7 +244,16 @@ export const BROWSER_SIDE_BY_SIDE = BROWSER_SIZE.min + BROWSER_SIZE.chat;
 // ── the store ──────────────────────────────────────────────────────────
 
 let current: AppBrowserState | null = null;
-let where: { home: BrowserHome | null; missing: BrowserMissing | null } = { home: null, missing: null };
+/** Where the browser is, why there is none when there is none, and
+ * whether it can open a page now: a server says `available` beside
+ * `missing`, and the app's own always can. */
+export interface BrowserWhere {
+  home: BrowserHome | null;
+  missing: BrowserMissing | null;
+  available: boolean;
+}
+
+let where: BrowserWhere = { home: null, missing: null, available: false };
 const listeners = new Set<() => void>();
 const tell = () => {
   for (const listener of listeners) listener();
@@ -255,15 +266,20 @@ const MISSING = new Set<BrowserMissing>(["none", "off", "path"]);
  * app's own page goes by the app instead, once it knows it has one. */
 export function noteServerBrowser(said: unknown) {
   if (where.home === "own") return;
-  const body = said && typeof said === "object" ? (said as { where?: unknown; missing?: unknown; state?: unknown }) : {};
+  const body = said && typeof said === "object" ? (said as { where?: unknown; missing?: unknown; available?: unknown; state?: unknown }) : {};
   const missing = MISSING.has(body.missing as BrowserMissing) ? (body.missing as BrowserMissing) : null;
-  where = { home: body.where === "server" ? "server" : "elsewhere", missing };
+  where = { home: body.where === "server" ? "server" : "elsewhere", missing, available: body.available !== false && missing === null };
   noteBrowserState(body.state ?? null);
 }
 
 /** Where the browser is, as last known, for code outside React. */
 export function browserHome(): BrowserHome | null {
   return where.home;
+}
+
+/** All of what is known of it, for code outside React. */
+export function browserWhere(): BrowserWhere {
+  return where;
 }
 
 /** What the app or the server last said. */
@@ -288,7 +304,7 @@ function start(load: () => Promise<unknown>) {
     .browserState()
     .then((state) => {
       if (!state) return ask();
-      where = { home: "own", missing: null };
+      where = { home: "own", missing: null, available: true };
       onState((next) => noteBrowserState(next));
       noteBrowserState(state);
     })
@@ -332,7 +348,7 @@ export function useAppBrowser(load: () => Promise<unknown>): AppBrowserState | n
 }
 
 /** Where the browser is, and why there is none when there is none. */
-export function useBrowserHome(load: () => Promise<unknown>): { home: BrowserHome | null; missing: BrowserMissing | null } {
+export function useBrowserHome(load: () => Promise<unknown>): BrowserWhere {
   useEffect(() => start(load), [load]);
   return useSyncExternalStore(
     (listener) => {
@@ -362,10 +378,11 @@ export function setBrowserPanel(next: { open?: boolean; width?: number }) {
 }
 
 /** An agent started browsing: the browser opens in a chat's dock, never a
- * room's, where several agents at work would pull it back and forth. */
+ * room's, where several agents at work would pull it back and forth, by
+ * the rule the terminal and the computer open by too (mayReveal in
+ * src/lib/dock.ts). */
 export function revealInDock() {
-  const key = dock.current();
-  if (key && !isRoomKey(key)) dock.show(key, "browser");
+  dock.reveal("browser");
 }
 
 /** Whether the browser is what the dock shows here, and the dock's width. */

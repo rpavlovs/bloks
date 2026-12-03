@@ -69,11 +69,13 @@ import {
 } from "./hosting-move.mjs";
 import { HOSTED_TARGET, OWN_LOCAL_KINDS, ServerAsks, othersFor, pairRefusal } from "./server-line.mjs";
 import { terminalQuery } from "./terminal-window.mjs";
+import { dockWindowQuery, isBrowserWindowQuery } from "./dock-window.mjs";
 import { conversationTarget, createNotch, notchPlatform } from "./notch.mjs";
 import { closeHides, trayOn, traySize } from "./tray.mjs";
 import { createQuitGuard, createQuitHint, isQuitKey } from "./quit-guard.mjs";
 import { AppBrowser, PROMPT_LIMIT, allowedForAgent, downloadName, holdDialogs, partitionFor, refusedNavigation } from "./app-browser.mjs";
 import * as browserExtensions from "./browser-extensions.mjs";
+import * as extensionWindowsKit from "./extension-windows.mjs";
 import os from "node:os";
 
 // vendored by scripts/bundle-updater.mjs: the packaged app has no
@@ -2325,7 +2327,7 @@ function showIn(win, id, query = "") {
  * nothing a reload would keep. */
 function pointWindows(id) {
   for (const win of BrowserWindow.getAllWindows()) {
-    if (win.isDestroyed() || win === hintWindow() || (windowWorkspace.get(win) ?? shownId) !== id) continue;
+    if (win.isDestroyed() || win === hintWindow() || isExtensionWindow(win) || (windowWorkspace.get(win) ?? shownId) !== id) continue;
     // a server that died again at once fails the load, and the next try
     // or the failure page points the window again
     if (win === notch.window()) {
@@ -2388,8 +2390,13 @@ const terminalWins = new Map();
 /** The ⌘Q hint's window, once it is made (electron/quit-guard.mjs): a
  * panel over the others, never a window a workspace is shown in. */
 let hintWindow = () => null;
+/** The owner's windows on Chrome extensions' own pages, each a popup or
+ * an options page in a workspace's browser session (openExtensionPage),
+ * by workspace, extension and page. Never a window the app is shown in. */
+const extensionWindows = new Map();
+const isExtensionWindow = (win) => [...extensionWindows.values()].includes(win);
 function isWorkspaceWindow(win) {
-  return Boolean(win) && !win.isDestroyed() && win !== quickWin && win !== notch.window() && win !== hintWindow() && !terminalWins.has(win);
+  return Boolean(win) && !win.isDestroyed() && win !== quickWin && win !== notch.window() && win !== hintWindow() && !terminalWins.has(win) && !isExtensionWindow(win);
 }
 
 // ── the notch ─────────────────────────────────────────────────────────
@@ -2501,6 +2508,20 @@ handle("notch:open", (event, target) => {
 function openTerminalWindow(botId, workspace = shownId) {
   const query = terminalQuery(botId);
   if (!query) throw new Error("not an agent");
+  openPanelWindow(query, workspace, "Terminal");
+}
+
+/** A panel of the side dock in a window of its own (dock-window.mjs). */
+function openDockWindow(target, workspace = shownId) {
+  const query = dockWindowQuery(target);
+  if (!query) throw new Error("not a panel");
+  openPanelWindow(query, workspace, "Bloks");
+}
+
+/** A window that draws one panel of the app's page: the one already open
+ * for the same query in the same workspace brought forward, or a new one
+ * a little down and across from the window it came out of. */
+function openPanelWindow(query, workspace, title) {
   for (const [win, has] of terminalWins) {
     if (has === query && windowWorkspace.get(win) === workspace && !win.isDestroyed()) {
       if (win.isMinimized()) win.restore();
@@ -2519,7 +2540,7 @@ function openTerminalWindow(botId, workspace = shownId) {
     minWidth: 420,
     minHeight: 240,
     icon: APP_ICON,
-    title: "Terminal",
+    title,
     backgroundColor: nativeTheme.shouldUseDarkColors ? DARK_BACKDROP : LIGHT_BACKDROP,
     // the same settings as the main window, written out for the same
     // reason: this page draws a shell, and a shell's output is somebody
@@ -2826,6 +2847,9 @@ function makeBrowserTab(held, tabId) {
     appLog(`browser: debugger did not attach: ${error?.message ?? error}`);
   }
   held.views.set(tabId, view);
+  // the page's icon, read through the tab's own session and kept as data,
+  // which is all the panel shows (shownIcon in server/browser-core.mjs)
+  let icon = "";
   const tab = {
     cdp: (method, params = {}) => boundedCdp(wc, method, params),
     url: () => (wc.isDestroyed() ? "" : wc.getURL()),
@@ -2834,6 +2858,7 @@ function makeBrowserTab(held, tabId) {
     loading: () => !wc.isDestroyed() && wc.isLoading(),
     canGoBack: () => !wc.isDestroyed() && wc.navigationHistory.canGoBack(),
     canGoForward: () => !wc.isDestroyed() && wc.navigationHistory.canGoForward(),
+    favicon: () => icon,
     close: () => {
       held.views.delete(tabId);
       try {
@@ -2847,6 +2872,31 @@ function makeBrowserTab(held, tabId) {
   const changed = () => held.browser.changed();
   for (const name of ["did-start-loading", "did-stop-loading", "page-title-updated", "did-navigate-in-page"]) wc.on(name, changed);
   wc.on("did-navigate", () => {
+    icon = "";
+  });
+  wc.on("page-favicon-updated", (_event, urls) => {
+    const url = (urls ?? []).find((u) => /^https?:/.test(u));
+    if (!url) return;
+    void tabIcon(wc, url).then((read) => {
+      if (wc.isDestroyed() || read === icon) return;
+      icon = read;
+      changed();
+    });
+  });
+  // An extension's own page never shows in a tab, however it came to be
+  // asked for: the extension itself moving a tab (chrome.tabs.update)
+  // starts no will-navigate. Its popup and options page are the owner's,
+  // in windows of their own (openExtensionPage). The stop waits a tick:
+  // stopping inside the event that announces the navigation takes the
+  // whole app down. One that commits all the same is sent to the blank
+  // page, and an agent's command is refused on it meanwhile
+  // (browser-core.mjs isExtensionPage).
+  const extensionPage = (url) => /^chrome-extension:/i.test(String(url ?? ""));
+  wc.on("did-start-navigation", (event) => {
+    if (event.isMainFrame && !event.isSameDocument && extensionPage(event.url)) setImmediate(() => !wc.isDestroyed() && wc.stop());
+  });
+  wc.on("did-navigate", (_event, url) => {
+    if (extensionPage(url)) void wc.loadURL("about:blank").catch(() => {});
     // a new document: the last snapshot's refs name nothing on it, and
     // no dialog of the last one is still a question
     tab.refs = new Map();
@@ -2964,7 +3014,7 @@ function placeTabs(held) {
       if (!win.contentView.children.includes(view)) win.contentView.addChildView(view);
       const shown = Boolean(held.bounds) && tabId === held.browser.state().activeTabId;
       if (shown) {
-        const { x, y, width, height } = held.bounds;
+        const { x, y, width, height } = emulateIn(view, held.bounds);
         view.setBounds({ x: Math.round(x * zoom), y: Math.round(y * zoom), width: Math.round(width * zoom), height: Math.round(height * zoom) });
       }
       view.setVisible(shown);
@@ -2994,7 +3044,44 @@ function boundsFrom(rect) {
   if (!rect || typeof rect !== "object") return null;
   const n = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(20_000, Number(v))) : NaN);
   const out = { x: n(rect.x), y: n(rect.y), width: n(rect.width), height: n(rect.height) };
-  return Object.values(out).some(Number.isNaN) || out.width < 40 || out.height < 40 ? null : out;
+  if (Object.values(out).some(Number.isNaN) || out.width < 40 || out.height < 40) return null;
+  // a viewport chosen in the panel: the size pages lay out at, within
+  // reason, and whether it is a phone's or a tablet's
+  const e = rect.emulate;
+  const ew = Math.round(Number(e?.width));
+  const eh = Math.round(Number(e?.height));
+  if (e && ew >= 200 && ew <= 2560 && eh >= 150 && eh <= 1600) out.emulate = { width: ew, height: eh, mobile: e.mobile === true };
+  return out;
+}
+
+/** A tab laid out at a chosen viewport and drawn scaled down to fit the
+ * panel's box, in its middle; or back at the box's own size. Remembered
+ * on the view, so nothing is asked of it again for the same size. */
+function emulateIn(view, bounds) {
+  const wc = view.webContents;
+  if (wc.isDestroyed()) return bounds;
+  const e = bounds.emulate;
+  const key = e ? `${e.width}x${e.height}:${e.mobile}:${Math.round(bounds.width)}x${Math.round(bounds.height)}` : "";
+  if (!e) {
+    if (view.emulated) wc.disableDeviceEmulation();
+    view.emulated = "";
+    return bounds;
+  }
+  const scale = Math.min(1, bounds.width / e.width, bounds.height / e.height);
+  const width = e.width * scale;
+  const height = e.height * scale;
+  if (view.emulated !== key) {
+    wc.enableDeviceEmulation({
+      screenPosition: e.mobile ? "mobile" : "desktop",
+      screenSize: { width: e.width, height: e.height },
+      viewPosition: { x: 0, y: 0 },
+      deviceScaleFactor: 0,
+      viewSize: { width: e.width, height: e.height },
+      scale,
+    });
+    view.emulated = key;
+  }
+  return { x: bounds.x + (bounds.width - width) / 2, y: bounds.y + (bounds.height - height) / 2, width, height };
 }
 
 /** Windows whose page is leaving: their tabs hide until the page that
@@ -3010,6 +3097,11 @@ function watchWindowForBrowser(win) {
       held.bounds = null;
       placeTabs(held);
     }
+  });
+  // the pages leave a closing window before it goes, so they are never
+  // taken down with it, and wait for the next panel to say where it is
+  win.once("close", () => {
+    for (const held of browsers.values()) if (held.win === win) detachBrowser(held);
   });
   win.once("closed", () => {
     for (const held of browsers.values()) if (held.win === win) held.win = null;
@@ -3060,19 +3152,93 @@ handle("browser-extensions:add", async (event, dir) => {
 });
 handle("browser-extensions:set-enabled", async (event, slug, enabled) => {
   const { id, ws } = extensionWorkspace(event);
+  if (!enabled) closeExtensionWindows(id, String(slug));
   await browserExtensions.setEnabled(browsers.get(id)?.ses ?? null, ws.dataDir, String(slug), Boolean(enabled));
   return browserExtensions.listView(ws.dataDir);
 });
 handle("browser-extensions:remove", (event, slug) => {
   const { id, ws } = extensionWorkspace(event);
+  closeExtensionWindows(id, String(slug));
   browserExtensions.removeExtension(browsers.get(id)?.ses ?? null, ws.dataDir, String(slug));
   return browserExtensions.listView(ws.dataDir);
 });
+handle("browser-extensions:open", (event, slug, page, anchor) => openExtensionPage(event, String(slug ?? ""), String(page ?? ""), anchor));
+
+// ── an extension's own pages, the owner's alone ──
+// Its toolbar popup and its options page, opened from the extensions
+// button in the Bloks browser, each in a window of its own in the
+// workspace's browser session and never a tab
+// (electron/extension-windows.mjs says why, and how).
+
+function closeExtensionWindows(workspaceId, slug) {
+  for (const [key, win] of [...extensionWindows]) {
+    const [id, of] = key.split("|");
+    if (id !== workspaceId || (slug && of !== slug)) continue;
+    extensionWindows.delete(key);
+    if (!win.isDestroyed()) win.close();
+  }
+}
+
+async function openExtensionPage(event, slug, page, anchor) {
+  const { id, ws } = extensionWorkspace(event);
+  if (page !== "popup" && page !== "options") throw new Error("An extension has a popup and an options page to open, and nothing else.");
+  const held = browserFor(id);
+  if (!held) throw new Error("This workspace has no browser here.");
+  await held.extensionsReady;
+  const entry = browserExtensions.readList(ws.dataDir).find((e) => e.slug === slug);
+  if (!entry?.enabled) throw new Error("That extension is not on in this browser.");
+  const api = held.ses.extensions ?? held.ses;
+  if (!entry.extensionId || !api.getExtension?.(entry.extensionId)) throw new Error(`${entry.name} is not loaded in this browser${entry.problem ? `: ${entry.problem}` : "."}`);
+  const url = browserExtensions.pageUrl(entry.extensionId, browserExtensions.pagesOf(entry.dir)[page] ?? "");
+  if (!url) throw new Error(page === "popup" ? `${entry.name} has no popup.` : `${entry.name} has no options page.`);
+  const key = `${id}|${slug}|${page}`;
+  const had = extensionWindows.get(key);
+  if (had && !had.isDestroyed()) {
+    had.show();
+    had.focus();
+    return { ok: true };
+  }
+  await extensionWindowsKit.openExtensionWindow({
+    BrowserWindow,
+    screen,
+    parent: BrowserWindow.fromWebContents(event.sender),
+    page,
+    partition: partitionFor(id),
+    title: entry.name,
+    url,
+    extensionId: entry.extensionId,
+    anchor,
+    made: (win) => {
+      extensionWindows.set(key, win);
+      win.once("closed", () => {
+        if (extensionWindows.get(key) === win) extensionWindows.delete(key);
+      });
+    },
+    // a link out of its pages is the person's to follow, in a tab of the
+    // Bloks browser held to that browser's rules, with the panel shown
+    out: (to) => {
+      if (!/^https?:/i.test(to) || refusedNavigation(to, { ownPorts: ownPorts() })) return;
+      try {
+        held.browser.newTab({ kind: "person" }).load(to);
+        for (const shown of windowsShowing(held.id)) shown.webContents.send("browser:reveal", {});
+      } catch {
+        /* the most tabs there may be are open */
+      }
+    },
+  });
+  return { ok: true };
+}
+
+/** A window the browser's pages may be laid over: a workspace's own, or
+ * the browser's window of its own (dock-window.mjs). */
+function browserMayShowIn(win) {
+  return isWorkspaceWindow(win) || (Boolean(win) && !win.isDestroyed() && isBrowserWindowQuery(terminalWins.get(win)));
+}
 
 handle("browser:bounds", (event, rect) => {
   const id = senderWorkspace(event);
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (!id || !win || !isWorkspaceWindow(win)) return null;
+  if (!id || !win || !browserMayShowIn(win)) return null;
   const held = browserFor(id);
   if (!held) return null;
   watchWindowForBrowser(win);
@@ -3175,6 +3341,12 @@ handle("browser:do", async (event, action, arg) => {
       await held.ses.clearStorageData();
       await held.ses.clearCache();
       return { ok: true };
+    case "screenshot": {
+      // the page in front at its own full size, for the person to keep
+      if (!wc || wc.isDestroyed()) return { error: "There is no page to take a picture of." };
+      const image = await wc.capturePage();
+      return image.isEmpty() ? { error: "There is no picture of this page yet." } : { ok: true, png: image.toPNG().toString("base64") };
+    }
     default:
       return { error: "The browser does not do that." };
   }
@@ -3206,6 +3378,21 @@ async function browserRead(id, said) {
 }
 
 /** A small picture of the tab on screen, for a phone looking on. */
+/** A page's icon fetched through its tab's own session, without cookies,
+ * as data: small images only, nothing at all otherwise. */
+async function tabIcon(wc, url) {
+  try {
+    const answer = await wc.session.fetch(url, { credentials: "omit", signal: AbortSignal.timeout(5_000) });
+    const type = (answer.headers.get("content-type") ?? "").split(";")[0].trim();
+    if (!answer.ok || !type.startsWith("image/")) return "";
+    const bytes = Buffer.from(await answer.arrayBuffer());
+    if (bytes.length > 24_000) return "";
+    return `data:${type};base64,${bytes.toString("base64")}`;
+  } catch {
+    return "";
+  }
+}
+
 async function browserThumbnail(id) {
   const held = browsers.get(id);
   const active = held?.browser.active;
@@ -3222,6 +3409,7 @@ async function browserThumbnail(id) {
 
 /** A deleted workspace's browser: its tabs closed, its session emptied. */
 async function forgetBrowser(id) {
+  closeExtensionWindows(id);
   const held = browsers.get(id);
   const ses = held?.ses ?? session.fromPartition(partitionFor(id));
   if (held) {
@@ -3802,6 +3990,7 @@ handle("shortcut:apply", (_event, accelerator) =>
 );
 handle("quick:hide", () => quickWin?.hide());
 handle("terminal:window", (event, botId) => openTerminalWindow(botId, senderWorkspace(event) ?? shownId));
+handle("dock:window", (event, target) => openDockWindow(target, senderWorkspace(event) ?? shownId));
 handle("quick:open-main", () => {
   quickWin?.hide();
   const [main] = BrowserWindow.getAllWindows().filter((w) => isWorkspaceWindow(w));
@@ -3847,14 +4036,20 @@ handle("auth:confirm", (_event, reason) => {
   return askHelper(["ask", said]);
 });
 
+// The Mac hears in the person's language: the one chosen in Bloks, or
+// with "System" the Mac's own (electron/resources/speech-helper.swift).
+// Only a language chosen outright is passed. "System" resolved the way
+// the menus resolve it comes to English on a Mac set to Russian, since
+// Bloks is not written in Russian, but the person still speaks it (#558).
+const speechLanguage = () => registry?.prefs?.language ?? null;
 handle("speech:start", (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (win) startSpeech(win);
+  if (win) startSpeech(win, { language: speechLanguage() });
 });
 handle("speech:stop", () => stopSpeech());
 handle("meeting:start", (event, options) => {
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (win) startMeeting(win, { system: Boolean(options?.system) });
+  if (win) startMeeting(win, { system: Boolean(options?.system), language: speechLanguage() });
 });
 handle("meeting:stop", () => stopMeeting());
 

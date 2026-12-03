@@ -138,7 +138,7 @@ An agent that cannot reach one is told in its prompt that it has
 neither, and so is a Codex agent whose Codex refuses the servers. Pi and
 Cline accept MCP servers and drop them (`mcp: false` in their specs), so
 they take none. The API models reach the cloud box through the harness's
-tool loop and nothing else; Antigravity takes none yet. Before a turn
+tool loop and nothing else. Before a turn
 the harness gets ready only what the engine
 takes: the Local VM is not claimed and the cloud box is not woken for an
 engine that cannot use them, and the agent is told plainly what its
@@ -166,6 +166,18 @@ answers to adding or filling in a server carry `missing`, the program
 without its arguments and with the home folder as `~`, which Settings
 shows as "Command not found". A `~/` command is handed over expanded,
 since nothing spawns through a shell.
+
+Antigravity runs every turn over `agy acp` through the ACP driver (its
+entry in `ACP_SPECS`, `server/drivers/acp.ts`), so its servers reach it
+like any ACP agent's: in `session/new`, or `session/resume` when the
+conversation goes on, the connectors as the `bloks_connectors` stdio
+bridge, stdio servers with their own environment, and the agent's
+browser and computer as stdio servers too, all over stdin, never in
+argv or agy's environment, and taken out of the native copy. agy 1.5.14
+does not say it takes HTTP servers, so an attached HTTP server refuses
+the turn with the reason, as for every ACP agent that does not. A
+resume cursor agy does not find opens a new session that is told the
+story.
 
 Where commands are looked for is PATH, and an app opened from Finder
 starts with launchd's. The desktop app asks the person's login shell
@@ -251,6 +263,55 @@ agent posts is never routed: it reaches only whom it names, as before.
 Team formation (`server/teams.ts`) sits on top: a senior agent can emit a
 fenced plan, which becomes an approval card. Only your yes creates the
 agents and the room.
+
+**Topics** (`server/room-topics.ts`) are threads inside a room, each with
+the agents who answer in it. A workflow's "Post in a room" step and a
+room's routine may name one (`topicId`): the post goes into that topic's
+thread and wakes only its agents. One closed or gone since it was set up
+fails the step or the run with the reason (`scheduledTopic`), never
+spilling into the main stream; saving a routine refuses a topic that is
+not open. The topics bar folds topics under their category
+(`topicFolders` in `src/lib/roomTopics.ts`): a folder with work or a
+question in it, or the topic being read, opens by itself, a quiet one is
+folded once there are several, and the person's choice wins. Every change
+to a room's topics is broadcast as `room.topics` too, which members hear
+(the owner's app has the whole room in its `blok` frame), so a member's
+screen follows topics opened, closed or changed by someone else.
+
+A workflow's "Post in a room" step may open a topic instead of naming
+one (`Step.newTopic`): each run opens it, its title filled in from the
+run's values, posts into it, and adds the topic's title and id to the
+step's values. The main stream says the workflow opened it.
+
+The room's lead can route work into topics, once the owner switches it
+on for the room (`BlokRecord.leadRoutes`, the switch in the topic dock on
+the main stream; `PATCH /api/bloks/:id` refuses it to an agent). Then
+each person's message in the main stream reaches the lead with a note
+(`routingNote`): the message's id, the open topics and the command,
+`bloks topic move <room> [<message>] --into <topic> | --new <title>
+[--to <agents>]`, which is `POST /api/bloks/:room/topics/move`. The
+route checks it whole before anything changes (`mayMove`, `movable`,
+`moveWakes` in `server/room-topics.ts`): only the lead while the owner
+lets it, or the owner or an admin; only a person's own text in the main
+stream, and each message once; only agents who work in the topic woken,
+never the one who moved it, and a move that would wake nobody is
+refused. The message keeps its place and gains `topicId` and `moved`
+(who, when), the main stream says who moved whose message where, and the
+topic's agents are woken with it there through the room's queue
+(`RoomAuthor.existing` and `reach`), behind the round that is answering
+it. A new topic opened this way is the lead's, as one it opens itself.
+
+A topic's folder is held where Bloks can hold it (`folderHold`). For a
+Claude Code turn on this computer in a topic with a folder, the driver
+hands the engine `server/topic-folder-hook.ts` as a PreToolUse hook on
+Write, Edit, MultiEdit and NotebookEdit (`SendTurnInput.writeOnly`),
+with the topic's folder under the turn's folder, the agent's own notes
+folder and the temp folder; a write anywhere else, through a link
+included, is refused before it runs and the agent is told why. It holds
+in every permission mode. It cannot hold a command run in a shell, any
+other engine's own tools, an agent that works elsewhere, one whose engine
+hooks the owner switched off, a shared room, or Windows, and the agent's
+brief says which (`folderHoldBrief`), as the topic dock does for people.
 
 ## Persistence
 
@@ -1074,8 +1135,21 @@ file only when it looks like a path in a deliverables folder, so the
 paths in a coding conversation stay text. Card and link open the same
 viewer: PDF, image, video (no autoplay; an unplayable format says so and
 offers the download), Markdown rendered with its source a click away,
-text, tables, HTML in a sandboxed frame. A failure says why and offers
-Try again, which asks for the file again and never starts a turn.
+text, tables, HTML in a sandboxed frame. A failure says why
+(`failureKind` and `failureActions` in `src/lib/sharedFile.ts`). Try
+again, which asks for the file again and never starts a turn, is
+offered only for a way there that failed for now (no answer, 408, 429,
+5xx): asking again for a file that was not shared, is gone, is not
+allowed or is too large only gets the same answer. For `shared: false`
+in the owner's own chat with the agent, Request share (GitHub 543)
+writes the ask into that chat's composer, after anything already
+typed, naming the exact path (`shareRequestText`, a `file:` URL as its
+path); `ChatView` provides it through `ShareRequestContext`
+(`src/lib/shareRequest.ts`), and a member's app or a room, which do not,
+say to ask the agent instead. Nothing is sent until the owner sends it.
+The agent then shares the file with `bloks share`, or says why it
+cannot; the link itself grants nothing, and the file opens only once it
+is shared, through the same checks as any shared file.
 
 An open viewer follows its file (`src/lib/followFile.ts`). The route
 answers `?version` with the file's `tag` and `size` and none of its
@@ -1489,9 +1563,8 @@ window, which Claude Code gives per message (`promptSize`) and in its
 result (`modelUsage[model].contextWindow`), Codex in
 `thread/tokenUsage/updated` (`last.inputTokens` against
 `modelContextWindow`), an ACP agent in `usage_update` (`used`, `size`),
-an OpenAI-compatible provider in each response's `prompt_tokens`, one
-reading per request of a tool loop, and Antigravity in each
-`agent_response` step's usage, whose window comes from the table. The lane keeps the latest as
+and an OpenAI-compatible provider in each response's `prompt_tokens`, one
+reading per request of a tool loop. The lane keeps the latest as
 `reading`, with the engine and model that made it (`store.noteReading`),
 and `laneFill` uses it only while the agent is on that engine and model,
 with the table in `server/context.ts` as the fallback window, which the
@@ -2088,27 +2161,30 @@ carries the lane it was written from (`AgentNote.laneId`), and the
 lane it arrives in remembers it (`TaskRecord.peerLanes`, by peer), so
 the answer goes back to the tab that asked: first to the lane whose
 message started the running turn, then to the one this lane is in
-exchange with (`replyLaneFor`, `agentLaneFor`). A new request goes to
-the recipient's first conversation (`mainLaneOf`). When the tab an
-exchange was in has been closed, the words go to the first
-conversation and the receipt says `laneClosed`, once: the stale peer
-lane is forgotten as it is found.
+exchange with (`replyLaneFor`, `agentLaneFor`). Opening a tab on
+another agent with `bloks tab` sets `peerLanes` on the sender's tab as
+well, so a follow-up `say` goes there before the peer has replied. A
+new request goes to the recipient's first conversation (`mainLaneOf`).
+When the tab an exchange was in has been closed, the words go to the
+first conversation and the receipt says `laneClosed`, once: the stale
+peer lane is forgotten as it is found.
 
-An agent may also name a lane with `taskId`, and that is held to a
-rule, because a lane id is a capability: words written there arrive as
-its next turn (GitHub 494). `agentLaneRefusal` allows one of the
-sender's own lanes, the recipient's first one, a lane the sender opened
-with `tab` (`TaskRecord.createdBy`), or one it is in exchange with
-either way round (the lane's `peerLanes` names the sender, or one of
-the sender's lanes names it), and refuses anything else with a 403
-that states the rule, before anything is claimed or written, on the
-kept-back message as on any other. A member's private lane is refused
-to every agent, its own included. The routes an agent uses on its own
-lanes by id (`/show`, `/artifacts`, renaming one) check the same rule;
-closing, `fresh`, `quiet` and the summary already take only the lane
-the turn is in, and `take-back` and `interrupt` name no lane. A lane
-that does not exist is a 404 as before, and the person's own
-credential never meets the rule.
+An agent may also name a lane with `taskId` (`bloks say --thread
+<conversation>`, by id or by exact title among allowed lanes), and
+that is held to a rule, because a lane id is a capability: words
+written there arrive as its next turn (GitHub 494). `agentLaneRefusal`
+allows one of the sender's own lanes, the recipient's first one, a
+lane the sender opened with `tab` (`TaskRecord.createdBy`), or one it
+is in exchange with either way round (the lane's `peerLanes` names the
+sender, or one of the sender's lanes names it), and refuses anything
+else with a 403 that states the rule, before anything is claimed or
+written, on the kept-back message as on any other. A member's private
+lane is refused to every agent, its own included. The routes an agent
+uses on its own lanes by id (`/show`, `/artifacts`, renaming one)
+check the same rule; closing, `fresh`, `quiet` and the summary already
+take only the lane the turn is in, and `take-back` and `interrupt`
+name no lane. A lane that does not exist is a 404 as before, and the
+person's own credential never meets the rule.
 
 Words that waited behind a busy agent carry where the sender's record
 of them is (`AgentNote.record`), and the record follows them once
@@ -2248,6 +2324,40 @@ its id so the next step is one command. An agent with no lead is at the
 top of its tree and reaches anyone. Rooms, jobs, intents and the
 person's own messages are not routed by it.
 
+The sidebar can list Favorites instead of every agent
+(`src/lib/agentFilter.ts`, a choice kept on the device): the pinned
+agents, the one on screen, and any other only while it has an unread
+reply or a conversation stopped for the person. A line under the list
+counts the rest and opens the Agents page, whose last group lists the
+archived agents with Restore beside each (the same `restoreBot` the
+sidebar's archive uses; deleting for good stays there).
+
+A team stays a room. A separate teams store was the other way, and it
+would have held a second list of members and a second lead beside the
+room's own, to be kept in step by hand; rooms already have the members,
+the crown and the place the team works. So New team on the Agents page
+(`src/components/NewTeamDialog.tsx`, the room dialog's picker and
+drawing) is `POST /api/registry/teams`: the room opened by the same
+`openRoom` as `POST /api/bloks`, answering through its lead unless the
+owner picks otherwise, and with "Members report to the lead" on, each
+member put under that lead in `registry.json` (`withTeamLead`). A line
+that cannot be drawn (the lead is under one of them) refuses the lot
+before the room is made. Each agent's card on the page shows its model,
+skills and teams, and its menu opens its conversation and settings,
+makes it a team's lead, or moves it. Moving is `POST
+/api/registry/agents/:id/team` with the team it leaves and the one it
+joins, either of them none; a team is never left with one agent, never
+given a ninth, and both rooms say what happened in a notice. A new lead
+is `POST /api/registry/teams/:room/lead`, the room's crown. The
+reporting lines follow those two only where they already matched the
+team (`afterTeamMove`, `afterHandover` in `server/registry.ts`): an
+agent that reported to the lead of the team it left reports to the lead
+of the one it joins, and a new lead takes the old one's place, the old
+one under it, when the team reported to the old one. Otherwise only the
+rooms change. All three routes are the owner's, refused to an agent
+(`/api/registry` is on NEVER), a member, and anyone but the owner's own
+devices, with the same check as the chart's.
+
 ## Goals
 
 A conversation can be given a goal, and then keeps working turn after
@@ -2320,9 +2430,8 @@ order, runs of spaces made one) and hashed (`callSignature` in
 event. Claude Code gives `block.input`, Codex the item's own request
 fields (a command and its folder, a patch's changes, an MCP call's server,
 tool and arguments, a search's query), an ACP agent its `rawInput` when it
-is not empty, and an API model the arguments it wrote. Antigravity and the
-cloud computer name the tool and nothing more, so their calls are not
-counted.
+is not empty, and an API model the arguments it wrote. The cloud computer
+names the tool and nothing more, so its calls are not counted.
 
 `RepeatWatch` counts each running turn's calls by signature, from nothing
 at every `startTurn` and forgotten at its end. When a call reaches 5, 10
@@ -2810,6 +2919,49 @@ while the pairing holds. An answer that stopped partway says how many
 messages went, so the agent does not send it all again. `--silent` sends
 either without a sound (`disable_notification`), for a batch. A paired
 agent is told the command alongside `bloks share`.
+
+What Bloks itself says in the owner's paired private chat, the agent
+hears too, marked as Bloks' and word for word (`server/telegram-notices.ts`).
+Media that did not arrive is noted in the turn it came with, after the
+caption and before what did arrive: Bloks' note and the notice it is
+sending the person, each cleaned of secrets before either goes
+(`InboxHooks.ownerClean`, `withBloksNote`), while the caption and what
+arrived stay as they were. The note says the notice is being sent, not
+that it arrived. Other chats keep the plain line, since a note inside a
+sender's words would read as theirs. A voice message nothing could hear
+is told there as Settings says it (`speech.hearingAdvice`): why nothing
+hears (`nobodyHears`: no key, one in the keys file waiting for approval,
+or an approved one gone or not selected), or what the answer means and
+where the key that was sent is fixed (`hearingError`; one from the
+approved keys file at its source, not by pasting another), with a
+Whisper server named rather than shown, since its address can carry any
+path. Then it says the voice message was not kept and has to be sent
+again. Elsewhere a refusal keeps the status alone, a transport failure
+keeps its safe reason, and a hearer that became unavailable is generic;
+none tells anyone else about the owner's key or account. Every note in
+that chat ends by saying the notice gives the agent no new permission:
+what it asks of the person, such as a new key or more credit, stays theirs. The stand-in for
+an answer with no
+words and the line about files that did not come are kept on the lane
+(`telegramNotices`, up to `MAX_TELEGRAM_NOTICES`) with what Telegram said
+of the send: it took it, refused it, or did not answer. It took it only if
+its answer carries the message's id (`send` with `receipt`); a success
+without one is not confirmed, and nothing is sent again. One Bloks stopped
+before it left, since the connection changed, is not kept: the person got
+nothing either. The owner's next
+own turn there opens with them; a person's, a delegate's, a group's or
+mail's never does, nor does one on another connection or for another
+owner. Nothing starts a turn for them and nothing sends them again. They
+are let go when a turn that heard them ends well (`CarriedNotices`), so a
+refused start, a failed turn or a restart leaves them for the next. The
+files line is made once, cleaned and one message long (`filesLine`):
+files past what fits are counted, not named, so what is kept is what was
+sent, and a refusal is never of half of it. A file whose upload was cut
+off, or met a Telegram server error, may have arrived, so it is named as
+not confirmed rather than not sent. A photo or file whose download failed
+for an unknown reason is told to try again; a file known to be too big
+still names the limit, and a missing file id or a file that could not be
+kept gets neither.
 
 While a Telegram turn runs the chat shows "typing" (`keepTyping`).
 Completed visible notes from its consuming turn go out as new silent messages
@@ -3822,18 +3974,119 @@ copies folder.
 What works, as Electron supports it: content scripts, a background page
 or service worker, `chrome.storage`, `runtime` messaging, `scripting`,
 `tabs` in part, `webRequest`, `management` and `i18n`. What does not, and
-is said before adding: toolbar buttons and popups (the browser has no
-toolbar for extensions), options pages, devtools panels, keyboard
-shortcuts, side panels, `activeTab`, native messaging (a password
-manager's link to its desktop app), context menus, notifications,
-identity, cookies, alarms, declarativeNetRequest, downloads, history and
-bookmarks, and anything Electron does not list. So most password
-managers load but cannot be unlocked here yet. Agents never install,
-open or switch one; `chrome-extension:` addresses are refused in every
-tab (`refusedNavigation`); an agent's commands are the fixed CDP list and
-never run in an extension's isolated world; and a password or payment
-field is still an approval card. A server's own headless browser takes
-no extensions yet.
+is said before adding: devtools panels, keyboard shortcuts, side panels,
+`activeTab`, native messaging (a password manager's link to its desktop
+app; Electron has no `connectNative` or `sendNativeMessage` at all),
+context menus, notifications, identity, cookies, alarms,
+declarativeNetRequest, downloads, history and bookmarks, and anything
+Electron does not list.
+
+An extension's toolbar popup and options page are the owner's to open,
+from the extensions button in the Bloks browser's toolbar
+(`src/components/browser/ExtensionsMenu.tsx`), so a password manager can
+be unlocked and set up. `pagesOf` reads `action.default_popup` (or
+version 2's `browser_action`/`page_action`) and `options_ui.page` (or
+`options_page`) from the copy, as paths inside it that are there, never a
+link, another scheme or a path that climbs out; `pageUrl` makes the
+`chrome-extension://<id>/` address only for an id Chrome gave. The bridge
+call `browser-extensions:open` (the app's page only, a workspace this app
+runs, an extension the owner switched on and Electron has loaded) opens
+the page with `electron/extension-windows.mjs`: a window of its own in
+the workspace's browser session, sandboxed, with no preload of ours, no
+debugger, and no place among the tabs, so no agent's tab list, tab
+picture or command reaches it. Its picture is kept from the screen's own
+capture (`setContentProtection`), so an agent working the computer
+cannot read a vault off the screen either. A popup is frameless, sits
+under the button, sizes itself to its page within Chrome's 25 to 800 by
+600 pixels (`enablePreferredSizeMode`), and closes when the focus goes
+elsewhere; an options page is an ordinary window. Either goes only to
+its own extension's pages (`isPageOf`): a link out of them is opened as
+the person's tab in the Bloks browser under `refusedNavigation`, and a
+window it tries to open is refused. Switching the extension off,
+removing it or forgetting the workspace closes its windows, and the app
+never takes one for a window of its own (`isWorkspaceWindow`,
+`pointWindows`).
+
+Being a page of its own rather than a bubble over a tab, a popup cannot
+tell which tab is the person's (`chrome.tabs.query({ active: true })`
+answers the popup itself, since it has the focus), so a password
+manager's "fill" button in its popup does not reach the page; its fill
+on the page itself does, and the compatibility list says so.
+
+Agents never install, open or switch one. `chrome-extension:` addresses
+are refused in every tab (`refusedNavigation`). An extension moving a tab
+to its own page itself (`chrome.tabs.update`) starts no `will-navigate`,
+so a tab also stops such a navigation a tick after `did-start-navigation`
+(stopping inside that event crashes Electron) and blanks one that commits
+all the same; while one is shown, every agent command on that tab is
+refused and a mention does not read it (`isExtensionPage` in
+`server/browser-core.mjs`). An agent's commands are the fixed CDP list and
+never run in an extension's isolated world, and a password or payment
+field is still an approval card; after a fill, a password reads as dots
+in a snapshot and is absent from `read`. What an extension draws into a
+page itself (a badge, an inline fill menu) is part of that page, and so
+of an agent's picture of it.
+
+The rules for reading, judging, copying and keeping an extension live in
+`server/browser-extensions.mjs`, which the app loads through
+`electron/browser-extensions.mjs` as it does `browser-core.mjs`, so both
+browsers treat a manifest the same way. `compatibility(info, { host })`
+judges it against the browser it is for: `"app"` (Electron's part of
+Chrome's support) or `"server"`.
+
+#### In a server's own browser
+
+A server with no app behind it (`server/server-browser.ts`) runs a
+headless Chrome, which has nearly all of Chrome's extension support. Its
+extensions are kept the same way, in the workspace's data folder, and
+loaded each time that Chrome starts, before any page is made, over its
+debugging line (`Extensions.loadUnpacked`, which a current Google Chrome
+or Chromium takes over the websocket; branded Chrome ignores
+`--load-extension` now). Chrome does not keep one loaded that way across
+a restart, so switching one off or removing it is `Extensions.uninstall`
+and the list. A Chrome that refuses the method has the reason said on
+each extension (`extensionLoadProblem`). What is said to be missing
+there: native messaging (no password manager's desktop app on a server),
+`activeTab`, context menus, notifications, side panels, devtools panels
+and keyboard shortcuts.
+
+The owner adds one from Settings, Browser, Chrome extensions, in the
+desktop app or the server's own page alike
+(`server/browser-extension-routes.ts`, `/api/browser/extensions`): the
+folder is chosen on their device (a directory input) and sent file by
+file into `<data>/browser-extensions/.staging/<id>/`, each path plain
+parts that stay inside it (`stagedPath`), at most 5,000 files, 25 MB a
+file and 100 MB in all, refused when sent twice. Nothing staged runs;
+`look` judges it for the same review screen, and only the owner's yes
+copies it in (`addFromFolder`, as the app's) and loads it; a staging
+nobody added is swept within the hour. Every route refuses an agent's
+credential, and members never reach `/api/browser/*`.
+
+An extension's own page is never a tab there either. A page target that
+attaches at a `chrome-extension:` address (an extension's
+`chrome.tabs.create`, or a run before this one) is closed; a tab an
+extension moves to its own page (which the Fetch guard does not hear) is
+sent to `about:blank` on `Page.frameNavigated`; and agent commands are
+refused on one meanwhile, as in the app. The owner's popup or options
+page is the extension view: a target of its own made at the page's
+address (a blank page sent there would change process and lose its
+session), in a window of its own (the shown tab is kept in front of its
+window for its pictures, and a page behind it paints nothing and takes
+no input), claimed before anything could close it, paused until its
+guard is on, held to its own extension's pages (a link out opens as the
+person's tab under the tab rules), sized 400 by 600 for a popup and to
+the panel for an options page, and pictured and driven through
+`/view/screen`, `/view/input` and `/view/close`, never through the tab
+routes, the tab list, `state()` or a thumbnail. One is open at a time, a
+dialog in it is answered no, a popup that closes itself closes the view,
+and a browser with a view open is not shut for being idle. The panel
+shows it over the page (`ExtensionView` in `BrowserPanel.tsx`), with
+"Only you see this" on it.
+
+A worker that auto-attach starts paused (an extension's background, a
+site's service worker) is now told to run before it is let go:
+detaching first left it paused for good, so an extension's background
+never answered.
 
 ## Terminals
 
@@ -3862,6 +4115,193 @@ full-window overlay, or, in the desktop app, a window of its own
 (`?terminal=<agent>`, `electron/terminal-window.mjs`), so moving it never
 rebuilds a screen. Where it sits and how it draws are kept in
 localStorage (`src/lib/terminalLayout.ts`, `src/lib/terminalPrefs.ts`).
+
+### An agent's own tabs
+
+An agent's ordinary commands run in its turn, never in these shells. For
+a command that keeps running (a dev server, a watcher, tests the person
+wants to watch) it can start a tab of its own: `bloks terminal run
+"<cmd>" [--title]` (`POST /api/agent/terminals`), which opens a shell in
+the conversation's folder on this computer and types the command into it
+once the shell has printed its prompt. The tab carries `agent` (name,
+conversation, command) in what the routes and the stream say, and the
+app draws it with the agent's badge and a line above the screen saying
+the agent started it and reads what it prints. The person can type in
+it, close it, or restart it (a restart keeps the label and types
+nothing). At most four of an agent's eight tabs are its own.
+
+Starting one is decided like any command the agent runs
+(`agentTerminalRun` in `server/index.ts`): someone at the wheel refuses
+it, a deny rule refuses it, an allow rule or the agent's `auto` or
+`full` mode lets it go, and anything else is a card in the conversation
+(the browser's gate, `BrowserGate`, so an answer that comes late is kept
+for the agent's next try). A turn a member asked for, a member's own
+agent and a room are held to the owner's yes. An agent whose commands run
+in another place (Where an agent works) is refused: a tab would not be
+its folder. Each start is written to the record as an approval.
+
+`bloks terminal read <tab> [--lines]` answers the tab's recent output as
+plain text (`plainText`: escape sequences out, carriage returns and
+backspaces applied; 80 lines, at most 400), marked as data. `list` and
+`stop` do what they say. These routes find only tabs the agent started:
+the person's tabs are never listed, read, stopped or shown by an agent,
+the person's own `/api/bots/:id/terminals` routes refuse an agent's
+credential, and no route lets an agent type into any tab.
+
+## The side dock
+
+One column on a conversation's right holds the agent's files, what the
+conversation changed, the Bloks browser, a terminal on the right, the
+agent's computer, a turn's timeline, a room's topic and extension panels
+(`src/lib/dock.ts`, `src/components/dock/SideDock.tsx`). It is open or
+not, on which panel, and with which panels open as tabs, per
+conversation; its width is per device.
+
+**Panes on every side.** The right pane is the dock as it was; a tab can
+move to the left, the top or the bottom from its pane's ⋯ menu ("Move this
+tab to", `moveTab`), which opens a pane on that side with a strip, a +, a
+⋯ and expand of its own, so a bottom pane can sit alongside the right
+one. Which side each panel sits on, and each side's pane, are remembered
+per conversation (`sides`, `panes`); the left pane's width and the top
+and bottom panes' heights per device (`bloks-dock-sizes`), as the right
+pane's width is. A panel is drawn by the pane on its side only. Expand
+(the button, the ⋯ menu, or ⇧⌘\ for the pane the keyboard is in or the
+first one open) lays a pane over the conversation until it is put back.
+A room keeps its one pane on the right. In the desktop app the ⋯ menu
+also opens Files, Changes or Background tasks in a window of its own
+(`dock:window`, `electron/dock-window.mjs`, which takes only those three
+names and ids that are ids; the page is `DockWindow.tsx`, read back by
+`src/lib/dockWindow.ts`), and a terminal in the terminal's own window;
+the browser and the computer draw over the window they belong to.
+
+**Strips past their room.** A pane's tabs and the conversation's tabs
+scroll sideways when they run past their room, with no scrollbar drawn;
+the side with more to see fades out (`fadeMask`, `src/lib/fadeScroll.ts`,
+a mask that is there only while that side overflows), a mouse wheel
+turned up or down scrolls them sideways, and the tab in front is kept in
+view.
+
+**Tabs and the +.** The panels open in a conversation are tabs along the
+dock's top, in the order they were opened, each with its own close
+(`closeTab`): closing the one in front brings its neighbour forward, and
+closing the last hides the dock. A panel that holds several things shows
+each as a tab of its own, flat in the strip: every shell of a terminal in
+the dock (an agent's own with its badge; `useTerminalTabs`, the terminal
+panel then drawing no strip of its own and its menu floating in the
+screen's corner) and every page of the browser (in the chat's scope). Its
+× closes that shell or page, + on it opens another, and the panel keeps
+them all drawn while hidden, so a shell's screen and a page stay as they
+were. Such a panel's tabs move together, since one terminal and one
+browser surface are drawn per window. What a panel keeps (open files, shells)
+outlives its tab. The + lists every kind the conversation offers, with
+what each holds (Changes says `+12 −3`, Files how many are open) and its
+key: Shift+Cmd+F Files, Shift+Cmd+D Changes, Shift+Cmd+B the browser and
+Cmd+J the terminal, heard in the desktop app only (`panelChord`,
+`src/lib/dockKeys.ts`). A panel with nothing to show is not a tab until
+something opens it. A place stored before tabs comes back with the panel
+it showed as its one tab. On a wide window the tabs sit in the window's
+top row, right over the dock (below); where the dock covers the chat, or
+there is no top row, they sit at the dock's own top.
+
+**Files** (the panel's id is still `docs`) is the agent's shared files
+folder as a tree with a filter box (`src/lib/fileTree.ts`, from `GET
+/api/bots/:id/artifacts`, asked again every eight seconds while shown),
+beside the files opened from it, from a card or from a path in the
+conversation. It is the same boundary as Shared files: never the folder
+the agent works in. Closing the last file leaves the tree. A text file
+opens at a line when asked (`NumberedText`). A room has no tree.
+
+**Changes** (`src/components/dock/ChangesPanel.tsx`) lists what the
+conversation's turns changed, from the photographs around each turn
+(`Checkpoints.laneChanges`): one difference per file from before the
+first turn that touched it to after the last, with lines added and
+removed, the turn's own files only, leaving out undone turns and
+rehearsals not applied, and a file made and gone again. `GET
+/api/threads/:id/changes`, `/changes/diff?path=` and `/changes/file?path=`
+answer the list, a file's diff with each line numbered on both sides,
+and the file as the conversation left it, from the kept copy, never the
+folder; picking a line number in the diff opens it there. Where the
+conversation's folder is a git repository a second view, Uncommitted,
+lists what git says is not committed there, whoever wrote it, with the
+branch and how far it is from its upstream (`server/git-changes.ts`, `GET
+/changes/git` and `/changes/git-diff?path=`): git only when it is really
+there (`realGit`), with no prompts, optional locks, fsmonitor or hooks,
+no external diff or textconv, literal paths, only paths git reported, and
+untracked files read only when plain and inside the folder. These routes
+are the owner's, like the turn diffs; an agent's credential and a
+member's device reach neither. Undo stays on each turn's card.
+
+**Background tasks** (`tasks`, `src/components/dock/TasksPanel.tsx`,
+`src/lib/backgroundTasks.ts`) lists what the conversation's agent has
+running beside the chat: its own terminal tabs, with what each runs,
+whether it still runs and the addresses it printed, to show, open in the
+browser or stop, and the jobs it took from the job board and has not
+finished, to open where the work is. The + says how many are running.
+Asked again every six seconds while the window is seen.
+
+**The browser's empty tab.** A tab with nothing in it (`blank`, the app's
+page view kept off it) shows what Bloks knows can be previewed
+(`src/lib/previews.ts`): the addresses on this computer the agent's own
+running terminal tabs printed (`localUrls` in `server/terminal.ts` keeps
+the last three a tab printed, http or https on localhost, 127.0.0.1,
+[::1] or 0.0.0.0 with a port, in what the terminal routes say), then the
+pages this window showed lately (`bloks-browser-recent`, six, web pages
+only), each with Open, under "Run a server to preview your app, or enter
+a URL." Nothing scans a port or starts a server.
+
+**In the window's top row.** On a wide window the conversation's header
+is the window's top row (`src/components/TitleBar.tsx`,
+`src/lib/titlebarSlot.ts`): after the workspace switcher, a hairline, then
+who the conversation is with (avatar, name and what the agent does, or
+where it works and how long it has been working), its buttons on the
+right, and over the dock the dock's tabs, + and hide, in a slot the dock
+sizes to its own width. The conversation's own tabs then sit where its
+header was, in the conversation's column only: the dock is a column of
+its own that starts right under the top row, its edge running up
+unbroken. A room does the same with its icon, its name and who answers
+in it. On a narrow window there is no top row and the header stays in
+the conversation, as before.
+
+**Opened by an agent's work.** An agent starting to use its browser or
+its computer in a chat opens that panel, by one rule (`mayReveal`): only
+in a chat, never a room; only when the window has room for the chat
+beside it; never while the keyboard is in a field of the dock; and never
+again in a conversation where the person put away a panel an agent's
+work had opened, until they open it there by hand (kept for the window,
+not stored). Browsing is heard from the browser (`browser:reveal` from
+the app, `browser.reveal` from the server); the computer is read off the
+turn's tool rows (`src/lib/dockActivity.ts`): a call on the computer's
+MCP server (or `computer_exec`), at most once a turn and only for calls
+made while the chat is on screen. The terminal is not opened by an
+agent's ordinary commands, which do not run in its shells.
+
+**Shown by an agent on purpose.** `bloks dock show <files|changes|
+browser|terminal|timeline|computer> [target] [--line]` (`POST
+/api/agent/dock`, and `dock_show` for the MCP server inside a turn) brings
+a panel forward in the conversation the agent is answering: one of its
+shared files at a line, the changes at a file it changed and a line, the
+browser on an http(s) page, one of its own terminal tabs, the timeline or
+the computer. The server checks the target is the agent's (its file, its
+tab, a file its conversation changed) and sends `dock.show` with the
+agent and conversation; owners' windows only. The window decides
+(`mayShow`, `dock.ask`): only that conversation's key; a chat, with room;
+never while the person types in the dock; and a panel the person closed
+stays closed for the rest of the turn it was closed in, where a turn is
+the person's message that started it (`currentTurn`), so the agent
+asking on a later turn brings it back. An ask for a conversation not on
+screen waits there for ten minutes. Asking for the panel already in
+front still goes ahead, for what it names inside it. Neither this nor the
+browser counts against the turn's twelve changes.
+
+Each tab carries one dot: orange while its panel waits on the person (an
+unanswered approval for a computer action, the browser taken over while
+an agent waits, a page dialog), purple while another person is at it
+(typing in a shared room), blue while an agent works in it (not drawn on
+the panel in front); a dot on a panel not open marks the + instead. In a
+chat the browser's tab strip can be narrowed to the tabs the chat's agent
+opened; tabs know their agent, not their conversation, and shells and the
+computer are the agent's whole, so the agent is the narrowest view the
+dock can give.
 
 ## Recall and notes about the person
 
@@ -4365,7 +4805,12 @@ browser's twelve (`browser_open` and the rest, through
 `POST /api/browser/command`), and three for Home Assistant once the owner
 allows it (see Home Assistant). It has no tool that approves, deletes or
 configures. `/api/mcp-config` gives the command to paste, using the
-runtime the server itself runs on.
+runtime the server itself runs on. Run inside an agent's turn, with the
+turn's credential in `BLOKS_TOKEN`, it also offers the side dock's tools
+for that agent and conversation: `dock_show` and `terminal_run`,
+`terminal_read`, `terminal_list` and `terminal_stop`, by the same routes
+and rules as `bloks dock` and `bloks terminal` (see The side dock and An
+agent's own tabs). Another app has no conversation, and no such tools.
 
 ## Lanes, unread and the sidebar
 
@@ -4662,6 +5107,74 @@ the card at once, so whichever comes first stands and the others are
 refused. The refusal of a second proposal names the open card's id and
 this command.
 
+### Models changed by the owner's instruction in chat
+
+A proposal waits for Apply at the computer Bloks runs on, which is in
+the way when the owner has already said exactly what they want from a
+paired Mac or their own private Telegram chat (GitHub 544). `bloks
+models apply-instruction [--message <id>]` is `POST
+/api/agent/models/instruction` with `{ message }`, and an API engine has
+the same as its `apply_model_instruction` tool. The agent only names the
+owner's message (no id is their newest in the conversation); anything
+else in the body is not read, and the answer lists it as `ignored`.
+The authority is the message, read by the server as stored
+(`server/model-instructions.ts`):
+
+- `notOwners`: the owner's own words, typed in the app, on a paired
+  device, or in the owner's own private Telegram chat. Not a member's
+  or a guest's (`author`), another agent's, a routine's, a goal's, a
+  notice, anything that came in `via` mail, a webhook or a bridge, a
+  Telegram contact, delegate or group, Signal, a message sent on
+  somebody's behalf, brought over from another conversation, queued,
+  taken back or with its delivery unsettled.
+- `instructionMessage`: in the calling agent's own conversation (not a
+  member's, a team's or a room's), at most `INSTRUCTION_MAX_AGE_MS` (30
+  minutes) since it was written, not edited after it was heard, and the
+  newest of the owner's messages there or the last one before the turn
+  started. The turn has to be running, the credential's own (`seq`), and
+  the owner's (`runsAsOwner`); a reply or messenger credential is
+  refused.
+- Once: the answer is kept on the message (`Message.modelInstruction`,
+  server written), so a second call for it changes nothing and answers
+  the first result again, with `again`.
+
+`parseInstruction` reads the words with fixed rules, in English and
+Ukrainian, typed or dictated: "change/update/switch/move/set [all |
+named agents | all except X] [from | on] A to B", "all A agents to B",
+"to B for everyone", and "upgrade/update [...] to the new/latest
+version" (or "upgrade all"). Courtesy around it and "and tell me what
+changed" are dropped. A question, a negation, a condition, reported
+speech, a quoted command, more than one instruction, an exception that
+cannot be read, or a message over `MAX_INSTRUCTION_CHARS` is no
+instruction. `planInstruction` reads it against the owner's agents
+(`modelWorld`, as for proposals): agents by name (a Ukrainian case
+ending allowed when it still names one), an exception that names nobody
+stops everything rather than becoming "all", and each agent stays on the
+engine it is on. Both models are resolved on that engine as its picker
+would (`modelNamed`: an id, a label, either without the maker's name, or
+on an engine that `acceptsAnyId` an id `pickerTakes` that is no prefix
+of a listed one); a model that could be two, or that no engine of the
+agents asked about has, plans nothing and the agent is told to ask which
+model the owner means. A model only another engine lists is skipped and
+pointed at a proposal. "The new version" follows `successor` in the
+engine's `ModelCatalog` to its newest (`newestOf`): Codex's own
+`upgrade` field where `model/list` gives one that names another model it
+shows, or a pair kept with Claude Code's built in list. An alias is no
+lineage, and a model with none is skipped with "ask"; when nothing in
+scope has one, the agent asks.
+
+The plan is checked again against what is saved (`blockers`, as for a
+proposal), then written in one `store.patchBots`: only `modelSelection.model`,
+on the same `instanceId`, with nothing awaited between the check and the
+write. A set that no longer matches writes nothing over a later edit.
+Effort, backups, accounts, permissions and defaults are not in the
+patch; a turn under way finishes on its model. Each agent is read back
+as saved: `changed` (agent, engine, from, to), `skipped` with why,
+`unverified` where the read back differs, or `nothingMatched`; each
+change is `settings.changed` with actor `you`. The agent tells the owner
+from that answer. Proposals stay for engine switches, other people's
+agents and anything unclear.
+
 ## Rule suggestions
 
 When the owner keeps answering the same approval the same way, Bloks
@@ -4705,8 +5218,8 @@ decides whether a request becomes a card. `full` also sets `fullAccess`
 on the turn, and each driver takes its engine's own guard off: Claude
 Code runs with `bypassPermissions` and no approval bridge, Codex with
 `danger-full-access` and `approvalPolicy: never` (stated on resume too),
-ACP engines in their `yolo` mode, Antigravity with
-`--dangerously-skip-permissions`. Nothing asks, so rules cannot refuse
+ACP engines in their `yolo` mode (Antigravity with
+`--dangerously-skip-permissions`). Nothing asks, so rules cannot refuse
 anything in that mode. A shared room never gets `fullAccess`, and nor
 does an email from anyone (see Email your agent): a turn somebody other
 than the owner asked for is held to the owner's yes, whatever the mode.
@@ -5206,6 +5719,17 @@ fails the turn with a notice and the place is looked at again until it
 answers, which the header shows (`workplaceStatus`). A container Bloks
 made is stopped, or removed, after its idle minutes.
 
+A container of Bloks' own desktop image (it carries the image's
+`dev.bloks.vm` label, `server/desktop-image.ts`), which a person can run
+by hand and point an agent at, starts as root while its desktop, its home
+and its computer-use driver are `cua`'s, and the driver refuses root. So
+everything Bloks runs in one runs as `cua` (`docker exec -u cua -e
+HOME=/home/cua`, also in the commands the person is shown), the Test runs
+the driver's `health_report` that way and is not Ready if it does not
+answer, and an agent there whose Computer is the Local VM gets that
+container's desktop as it, through the same bridge as the Local VM,
+instead of Bloks' own Local VM (GitHub 541).
+
 ## Usage and spending limits
 
 Usage is counted from events the drivers already emit
@@ -5215,18 +5739,21 @@ engine and, for a member's turn, the person who started it, about a year
 of them, a convenience rather than an accounting record. It never claims
 to know what is left of a subscription or a key: nothing exposes that,
 and inventing the denominator would be worse than leaving it out. What a
-Claude or ChatGPT plan has left comes from the engine itself, as its last
-turn said (`server/plan-usage.ts`), and Bloks AI's from its service, as
-shares.
+Claude, ChatGPT, or Antigravity plan has left comes from the engine
+itself (`server/plan-usage.ts`): Claude Code and Codex report it on the
+side of each turn, and Antigravity reports its Gemini and Claude/GPT
+quota pools through its read-only `agy -p "/usage" --output-format json`
+command alongside the plan tier from ACP `session/new`. Bloks AI's comes
+from its service, as shares.
 
 A turn its engine never ran is not usage (`turnRan`): the program is not
 there or could not start, or Bloks refused the turn before the words
 went. It is not counted unless the engine said it used something after
 all, and a day's bucket that holds only turns that failed with nothing
 to show (`carriesUsage`) is left out of the report and its menus. Limits
-shows a Claude Code or Codex plan only for an engine installed here, one
-with a plan reading, or one that answered a turn in the span in view, so
-a computer without either CLI shows neither.
+shows a Claude Code, Codex, or Antigravity plan only for an engine
+installed here, one with a plan reading, or one that answered a turn in
+the span in view, so a computer without those CLIs shows none of them.
 
 A cost is an engine's own price when it reports one (OpenRouter does, as
 `usage.cost`). Most API engines report tokens and no price, so a turn that

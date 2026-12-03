@@ -17,22 +17,37 @@
 //   per device         the dock's width, as the sidebar's is: how much of
 //                      the window it should take depends on the screen.
 //
+// The panels a conversation has open are tabs along the dock's top, in
+// the order they were opened, and a + beside them lists every kind this
+// conversation offers. Closing a tab brings its neighbour forward;
+// closing the last one hides the dock. A panel with nothing to show is
+// never a tab until something asks for it, so the strip stays short.
+//
 // Panels a conversation cannot have (a browser on a phone looking at the
 // Mac, a terminal in a room) are not this file's business: the dock is
 // told which it offers and shows only those. Nothing here opens the dock
-// by itself; something the person did, or an agent starting to browse in
-// a chat, asks for it, and a room never opens it on its own.
+// by itself; something the person did asks for it, an agent starting to
+// use its browser or its computer in a chat does (mayReveal below), or
+// an agent asks for a panel on purpose with `bloks dock show` (mayShow),
+// and a room never opens it on its own. The terminal is opened for an
+// agent only that way, on one of the agent's own tabs: the person's
+// shells are theirs, and an agent's ordinary commands do not run in them.
 //
 // No React and no page in the part the tests read; the store and the hook
 // are at the end.
 import { useSyncExternalStore } from "react";
 
-export type DockPanel = "docs" | "browser" | "terminal" | "computer" | "trace" | "topic" | "extensions";
+// "docs" is the Files panel: the agent's shared files as a tree, and the
+// ones opened beside it. Its id is older than its name, and stays so
+// what a conversation remembered still opens.
+export type DockPanel = "docs" | "changes" | "browser" | "terminal" | "tasks" | "meeting" | "computer" | "trace" | "topic" | "extensions";
 
-/** The order the ribbon lists panels in, whichever are offered. */
+/** The order the + menu lists panels in, whichever are offered. */
 // "extensions" holds every running workspace extension's panels, as tabs
 // of its own (src/components/extensions/ExtensionDock.tsx, GitHub 507).
-export const DOCK_PANELS: readonly DockPanel[] = ["topic", "docs", "browser", "terminal", "computer", "trace", "extensions"];
+// "tasks" is Background tasks: the agent's own terminal tabs and the jobs
+// it took (src/components/dock/TasksPanel.tsx).
+export const DOCK_PANELS: readonly DockPanel[] = ["topic", "docs", "changes", "browser", "terminal", "tasks", "meeting", "computer", "trace", "extensions"];
 
 /** A file open in the dock: an agent's shared file, by its name. */
 export interface DockDoc {
@@ -44,10 +59,46 @@ export interface DockDoc {
   size: number;
 }
 
-export interface DockPlace {
+/** Where a pane sits around the conversation. The right one is the dock
+ * as it always was; a tab can move to any of the four. */
+export type DockSide = "right" | "left" | "bottom" | "top";
+export const DOCK_SIDES: readonly DockSide[] = ["right", "left", "bottom", "top"];
+export type OtherSide = Exclude<DockSide, "right">;
+
+/** One pane besides the right: open or not, and on which panel. */
+export interface DockPane {
   open: boolean;
-  /** The panel shown, or last shown before the dock was closed. */
   panel: DockPanel | null;
+}
+
+/** A corner of the conversation a minimized panel sits in (MiniDock.tsx). */
+export type DockCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
+export const DOCK_CORNERS: readonly DockCorner[] = ["top-left", "top-right", "bottom-left", "bottom-right"];
+/** Most panels minimized at once in one conversation. */
+export const MAX_MINIMIZED = 2;
+
+/** A panel taken out of its pane into a small window over the
+ * conversation, and the corner it sits in. */
+export interface DockMini {
+  panel: DockPanel;
+  corner: DockCorner;
+}
+
+export interface DockPlace {
+  /** The right pane: open or not, and the panel shown there, or last shown
+   * before it was closed. */
+  open: boolean;
+  panel: DockPanel | null;
+  /** The panels open as tabs, in the order they were opened, whichever
+   * pane each is in. */
+  tabs: DockPanel[];
+  /** The panes on the other sides, and which side each panel moved to
+   * (a panel not named here is on the right). */
+  panes?: Partial<Record<OtherSide, DockPane>>;
+  sides?: Partial<Record<DockPanel, OtherSide>>;
+  /** The panels minimized, oldest first (MAX_MINIMIZED at most). Not
+   * tabs while they are: putting one back makes it a tab again. */
+  minimized?: DockMini[];
   docs: DockDoc[];
   /** The document in front, among `docs`. */
   doc: string | null;
@@ -57,7 +108,53 @@ export interface DockPlace {
 
 export interface DockState {
   places: Record<string, DockPlace>;
+  /** The right pane's width. */
   width: number;
+  /** The other panes' width (left) and height (top, bottom). */
+  sizes?: Partial<Record<OtherSide, number>>;
+}
+
+/** A pane across the top or bottom: how tall it may be. */
+export const ACROSS_SIZE = { min: 160, chat: 220, fallback: 300 } as const;
+
+export function clampPaneHeight(height: number, room: number): number {
+  const max = Math.max(ACROSS_SIZE.min, room - ACROSS_SIZE.chat);
+  return Math.round(Math.min(max, Math.max(ACROSS_SIZE.min, Number.isFinite(height) ? height : ACROSS_SIZE.fallback)));
+}
+
+/** Which side a panel sits on in this conversation. */
+export function sideOf(place: DockPlace, panel: DockPanel): DockSide {
+  return place.sides?.[panel] ?? "right";
+}
+
+/** A side's pane: open or not, on which panel. */
+export function paneOf(place: DockPlace, side: DockSide): DockPane {
+  if (side === "right") return { open: place.open, panel: place.panel };
+  return place.panes?.[side] ?? { open: false, panel: null };
+}
+
+function withPane(place: DockPlace, side: DockSide, pane: DockPane): DockPlace {
+  if (side === "right") return { ...place, open: pane.open, panel: pane.panel };
+  return { ...place, panes: { ...place.panes, [side]: pane } };
+}
+
+/** The tabs in one side's pane, in the order they were opened. */
+export function tabsOn(place: DockPlace, side: DockSide): DockPanel[] {
+  return place.tabs.filter((t) => sideOf(place, t) === side);
+}
+
+/** Where a new tab of a panel's kind goes when a pane's + asks for one: to
+ * the pane that already holds that panel, if one does, so a page opened
+ * from the terminal's pane joins the browser's and a shell opened from the
+ * browser's pane joins the terminal's; otherwise to the pane that asked. */
+export function sideForNew(place: DockPlace, panel: DockPanel, asking: DockSide): DockSide {
+  return place.tabs.includes(panel) ? sideOf(place, panel) : asking;
+}
+
+/** Whether a panel is on screen, in whichever pane it is in. */
+export function shownAnywhere(place: DockPlace, panel: DockPanel): boolean {
+  const pane = paneOf(place, sideOf(place, panel));
+  return pane.open && pane.panel === panel;
 }
 
 /** Most documents one conversation keeps open; the oldest behind the one
@@ -78,7 +175,9 @@ export function clampDockWidth(width: number, room: number): number {
   return Math.round(Math.min(max, Math.max(DOCK_SIZE.min, Number.isFinite(width) ? width : DOCK_SIZE.fallback)));
 }
 
-export const EMPTY_PLACE: DockPlace = { open: false, panel: null, docs: [], doc: null, at: 0 };
+export const EMPTY_PLACE: DockPlace = { open: false, panel: null, tabs: [], docs: [], doc: null, at: 0 };
+
+const withTab = (tabs: readonly DockPanel[], panel: DockPanel): DockPanel[] => (tabs.includes(panel) ? [...tabs] : [...tabs, panel]);
 
 export const docId = (botId: string, name: string) => `${botId}/${name}`;
 
@@ -107,38 +206,217 @@ function forgetOldest(places: Record<string, DockPlace>): Record<string, DockPla
 /** Open on a panel. Asking again for the one shown keeps it shown: the
  * ribbon picks a panel, it does not close the dock (the X does). */
 export function showPanel(state: DockState, key: string, panel: DockPanel, now = Date.now()): DockState {
-  return withPlace(state, key, (p) => ({ ...p, open: true, panel }), now);
+  return withPlace(state, key, (p) => withPane({ ...unminimized(p, panel), tabs: withTab(p.tabs, panel) }, sideOf(p, panel), { open: true, panel }), now);
+}
+
+/** The place without that panel among its minimized ones. */
+function unminimized(place: DockPlace, panel: DockPanel): DockPlace {
+  if (!place.minimized?.some((m) => m.panel === panel)) return place;
+  const rest = place.minimized.filter((m) => m.panel !== panel);
+  const { minimized: _gone, ...without } = place;
+  return rest.length ? { ...without, minimized: rest } : without;
+}
+
+/** The panels minimized in a place. */
+export function minimizedIn(place: DockPlace): DockMini[] {
+  return place.minimized ?? [];
+}
+
+/** Whether another panel can be minimized here. */
+export function canMinimize(place: DockPlace, panel: DockPanel): boolean {
+  const now = minimizedIn(place);
+  return !now.some((m) => m.panel === panel) && now.length < MAX_MINIMIZED;
+}
+
+/**
+ * A tab minimized: it leaves its pane as closing it would (the one beside
+ * it comes forward, and the right pane left with none shows its list) and
+ * sits in a corner of the conversation, beside any already there. What
+ * the panel holds is kept. Refused past MAX_MINIMIZED.
+ */
+export function minimizeTab(state: DockState, key: string, panel: DockPanel, now = Date.now(), corner: DockCorner = "top-right"): DockState {
+  if (!canMinimize(placeIn(state, key), panel)) return state;
+  const closed = placeIn(state, key).tabs.includes(panel) ? closeTab(state, key, panel, now) : state;
+  return withPlace(closed, key, (p) => ({ ...p, minimized: [...minimizedIn(p), { panel, corner }] }), now);
+}
+
+/** A minimized panel put back: a tab again, in front on its own side. */
+export function restoreTab(state: DockState, key: string, panel: DockPanel, now = Date.now()): DockState {
+  if (!minimizedIn(placeIn(state, key)).some((m) => m.panel === panel)) return state;
+  return showPanel(state, key, panel, now);
+}
+
+/**
+ * A minimized panel's window closed: out of its corner and a tab again on
+ * its own side, kept for when the person opens the side panel, which is
+ * not opened for it. A pane open on its list shows it, a list being where
+ * there is nothing in front.
+ */
+export function dismissMini(state: DockState, key: string, panel: DockPanel, now = Date.now()): DockState {
+  const place = placeIn(state, key);
+  if (!minimizedIn(place).some((m) => m.panel === panel)) return state;
+  return withPlace(
+    state,
+    key,
+    (p) => {
+      const next = { ...unminimized(p, panel), tabs: withTab(p.tabs, panel) };
+      const side = sideOf(next, panel);
+      const pane = paneOf(next, side);
+      return pane.panel === null ? withPane(next, side, { open: pane.open, panel }) : next;
+    },
+    now,
+  );
+}
+
+/** A minimized panel dropped in another corner. */
+export function moveMini(state: DockState, key: string, panel: DockPanel, corner: DockCorner, now = Date.now()): DockState {
+  const place = placeIn(state, key);
+  if (!minimizedIn(place).some((m) => m.panel === panel && m.corner !== corner)) return state;
+  return withPlace(state, key, (p) => ({ ...p, minimized: minimizedIn(p).map((m) => (m.panel === panel ? { panel, corner } : m)) }), now);
+}
+
+/**
+ * A tab moved to another side: it is shown there, in that side's pane,
+ * and the pane it left brings its neighbour forward, or closes when it
+ * has none. Remembered per conversation.
+ */
+export function moveTab(state: DockState, key: string, panel: DockPanel, side: DockSide, now = Date.now()): DockState {
+  const place = placeIn(state, key);
+  const from = sideOf(place, panel);
+  if (from === side) return showPanel(state, key, panel, now);
+  return withPlace(
+    state,
+    key,
+    (p) => {
+      let next = unminimized(p, panel);
+      const left = paneOf(p, from);
+      if (left.panel === panel) {
+        const rest = tabsOn(p, from).filter((t) => t !== panel);
+        const at = Math.max(0, tabsOn(p, from).indexOf(panel));
+        const neighbour = rest[Math.min(at, rest.length - 1)] ?? null;
+        next = withPane(next, from, { open: left.open && neighbour !== null, panel: neighbour });
+      }
+      const sides = { ...next.sides };
+      if (side === "right") delete sides[panel];
+      else sides[panel] = side;
+      next = { ...next, sides, tabs: withTab(next.tabs, panel) };
+      return withPane(next, side, { open: true, panel });
+    },
+    now,
+  );
+}
+
+/** A tab closed: the one beside it comes forward if it was in front.
+ * Closing the right pane's last tab leaves it open on its list of what it
+ * can show (SideDock.tsx), as an empty pane does when it is first opened;
+ * another side's pane closes with its last tab. What the panel kept
+ * (documents, shells) is not this tab's to end. */
+export function closeTab(state: DockState, key: string, panel: DockPanel, now = Date.now()): DockState {
+  const place = placeIn(state, key);
+  const side = sideOf(place, panel);
+  const pane = paneOf(place, side);
+  const onSide = tabsOn(place, side);
+  const at = onSide.indexOf(panel);
+  if (at < 0 && pane.panel !== panel) return state;
+  const tabs = place.tabs.filter((p) => p !== panel);
+  if (pane.panel !== panel) return withPlace(state, key, (p) => ({ ...p, tabs }), now);
+  const rest = onSide.filter((p) => p !== panel);
+  const next = rest[Math.min(Math.max(at, 0), rest.length - 1)] ?? null;
+  return withPlace(state, key, (p) => withPane({ ...p, tabs }, side, { open: pane.open && (next !== null || side === "right"), panel: next }), now);
 }
 
 /** Closed, with everything in it kept for when it opens again. */
-export function hideDock(state: DockState, key: string, now = Date.now()): DockState {
-  if (!placeIn(state, key).open) return state;
-  return withPlace(state, key, (p) => ({ ...p, open: false }), now);
+export function hideDock(state: DockState, key: string, now = Date.now(), side: DockSide = "right"): DockState {
+  const pane = paneOf(placeIn(state, key), side);
+  if (!pane.open) return state;
+  return withPlace(state, key, (p) => withPane(p, side, { ...pane, open: false }), now);
 }
 
-/** The header's toggle: closed opens on the panel last shown (or the
- * first offered), open closes. */
+/** The header's toggle, for the right pane: the side a panel opens on
+ * unless the person moved one elsewhere, since it keeps the conversation
+ * where it was read. Closed, it opens on the tab last shown there, or the
+ * one opened last, if still offered; with no tab there it opens on its
+ * list of what it can show, and nothing is opened for the person. Open,
+ * it closes. */
 export function toggleDock(state: DockState, key: string, offered: readonly DockPanel[], now = Date.now()): DockState {
   const place = placeIn(state, key);
   if (place.open) return hideDock(state, key, now);
-  const panel = place.panel && offered.includes(place.panel) ? place.panel : pickPanel(place, offered);
-  return panel ? showPanel(state, key, panel, now) : state;
-}
-
-/** What to show when nothing says: open documents first, then the first
- * panel offered. */
-export function pickPanel(place: DockPlace, offered: readonly DockPanel[]): DockPanel | null {
-  if (place.docs.length && offered.includes("docs")) return "docs";
-  return DOCK_PANELS.find((p) => p !== "docs" && offered.includes(p)) ?? (offered.includes("docs") ? "docs" : null);
+  const onRight = tabsOn(place, "right").filter((p) => offered.includes(p));
+  const panel = place.panel && onRight.includes(place.panel) ? place.panel : (onRight[onRight.length - 1] ?? null);
+  return withPlace(state, key, (p) => withPane(p, "right", { open: true, panel }), now);
 }
 
 /** A panel that went away (a terminal moved out of the dock): if it was
  * the one shown, the dock closes rather than showing something else the
  * person did not ask for. */
 export function dropPanel(state: DockState, key: string, panel: DockPanel, now = Date.now()): DockState {
+  if (minimizedIn(placeIn(state, key)).some((m) => m.panel === panel)) state = withPlace(state, key, (p) => unminimized(p, panel), now);
   const place = placeIn(state, key);
-  if (place.panel !== panel) return state;
-  return withPlace(state, key, (p) => ({ ...p, open: false, panel: null }), now);
+  const side = sideOf(place, panel);
+  if (paneOf(place, side).panel !== panel) return place.tabs.includes(panel) ? withPlace(state, key, (p) => ({ ...p, tabs: p.tabs.filter((t) => t !== panel) }), now) : state;
+  return withPlace(state, key, (p) => withPane({ ...p, tabs: p.tabs.filter((t) => t !== panel) }, side, { open: false, panel: null }), now);
+}
+
+// ── opened by an agent's work ──────────────────────────────────────────
+
+/** Room enough for the chat, the dock and the sidebar beside them: below
+ * it the dock would cover the chat, so an agent's work never opens it. */
+export const REVEAL_WIDTH = DOCK_SIDE_BY_SIDE + 240;
+
+/**
+ * Whether an agent starting to use a panel (its browser or its computer)
+ * opens the dock on it, by itself. One rule for both:
+ *
+ *   - only in a chat: in a room several agents at once would pull it back
+ *     and forth;
+ *   - only where the chat keeps its room beside the dock;
+ *   - never while the person is typing into what the dock already shows
+ *     (the address bar, a shell): the panel would go from under the keys;
+ *   - never again in a conversation where the person put away a panel an
+ *     agent's work had opened, until they open it there themselves: one
+ *     no is enough.
+ *
+ * Opening never moves the keyboard either: neither panel takes focus when
+ * it is shown.
+ */
+export function mayReveal(
+  key: string | null,
+  place: DockPlace,
+  panel: DockPanel,
+  room: { width: number; typingInDock: boolean; declined?: boolean },
+): boolean {
+  if (!key || isRoomKey(key)) return false;
+  if (room.width < REVEAL_WIDTH || room.declined) return false;
+  // on screen in a pane, or minimized: either way it is in view already
+  if (shownAnywhere(place, panel) || minimizedIn(place).some((m) => m.panel === panel)) return false;
+  return !(anyPaneOpen(place) && room.typingInDock);
+}
+
+/**
+ * Whether an agent's `bloks dock show` brings a panel in front of the
+ * person, in the conversation the agent is answering. The same rule as
+ * an agent's work opening one, with two differences. Asking for the panel
+ * already in front still goes ahead (it may name a file, a page or a tab
+ * in it), unless the person is typing there. And a no is for the turn it
+ * was given in: a panel the person put away stays away for the rest of
+ * that turn, and an agent asking again on a later turn brings it back.
+ * `declinedIn` is the turn the person put it away in, `turn` the one
+ * asking now (src/lib/dockActivity.ts, currentTurn).
+ */
+export function mayShow(
+  key: string | null,
+  place: DockPlace,
+  room: { width: number; typingInDock: boolean; declinedIn?: string | null; turn: string },
+): boolean {
+  if (!key || isRoomKey(key)) return false;
+  if (room.width < REVEAL_WIDTH) return false;
+  if (room.declinedIn !== undefined && room.declinedIn === room.turn) return false;
+  return !(anyPaneOpen(place) && room.typingInDock);
+}
+
+/** Whether any of a conversation's panes is open. */
+export function anyPaneOpen(place: DockPlace): boolean {
+  return DOCK_SIDES.some((side) => paneOf(place, side).open);
 }
 
 /** A file opened in the dock: in front if it is open already, else added
@@ -151,7 +429,8 @@ export function openDoc(state: DockState, key: string, doc: Omit<DockDoc, "id">,
     (p) => {
       const known = p.docs.find((d) => d.id === id);
       const docs = known ? p.docs.map((d) => (d.id === id ? { ...d, ...doc, id } : d)) : [...p.docs, { ...doc, id }];
-      return { ...p, open: true, panel: "docs", docs: docs.length > MAX_DOCS ? docs.slice(docs.length - MAX_DOCS) : docs, doc: id };
+      const kept = docs.length > MAX_DOCS ? docs.slice(docs.length - MAX_DOCS) : docs;
+      return withPane({ ...p, tabs: withTab(p.tabs, "docs"), docs: kept, doc: id }, sideOf(p, "docs"), { open: true, panel: "docs" });
     },
     now,
   );
@@ -162,22 +441,23 @@ export function selectDoc(state: DockState, key: string, id: string, now = Date.
   return withPlace(state, key, (p) => ({ ...p, doc: id }), now);
 }
 
-/** A file closed: the one beside it comes to the front, and closing the
- * last one closes the dock if documents were what it showed. */
+/** A file closed: the one beside it comes to the front. Closing the last
+ * one leaves the Files panel on its tree, which is still worth showing. */
 export function closeDoc(state: DockState, key: string, id: string, now = Date.now()): DockState {
   const place = placeIn(state, key);
   const at = place.docs.findIndex((d) => d.id === id);
   if (at < 0) return state;
   const docs = place.docs.filter((d) => d.id !== id);
   const doc = place.doc === id ? (docs[Math.min(at, docs.length - 1)]?.id ?? null) : place.doc;
-  const empty = docs.length === 0 && place.panel === "docs";
-  return withPlace(state, key, (p) => ({ ...p, docs, doc, ...(empty ? { open: false, panel: null } : {}) }), now);
+  return withPlace(state, key, (p) => ({ ...p, docs, doc }), now);
 }
 
 // ── kept on this device ────────────────────────────────────────────────
 
 export const DOCK_KEY = "bloks-dock";
 export const DOCK_WIDTH_KEY = "bloks-dock-width";
+/** The other panes' width and heights, on this device too. */
+export const DOCK_SIZES_KEY = "bloks-dock-sizes";
 /** The browser's own width, from before the dock: the dock opens at it
  * the first time, so a browser someone had sized stays that size. */
 export const LEGACY_BROWSER_WIDTH_KEY = "bloks-browser-width";
@@ -200,7 +480,64 @@ function cleanDoc(raw: unknown): DockDoc | null {
 }
 
 /** What was stored, or nothing for anything in it that is not a place. */
-export function parseDock(raw: string | null, width: string | null, legacyWidth: string | null = null): DockState {
+const OTHER_SIDES = new Set<string>(["left", "bottom", "top"]);
+
+/** The panes on the other sides, and which panel moved where, as stored:
+ * anything that is not a side or a panel is dropped. */
+function cleanSides(v: Record<string, unknown>, tabs: readonly DockPanel[]): Pick<DockPlace, "panes" | "sides"> {
+  const out: Pick<DockPlace, "panes" | "sides"> = {};
+  if (v.sides && typeof v.sides === "object") {
+    const sides: Partial<Record<DockPanel, OtherSide>> = {};
+    for (const [panel, side] of Object.entries(v.sides as Record<string, unknown>)) {
+      if (PANEL_SET.has(panel) && typeof side === "string" && OTHER_SIDES.has(side)) sides[panel as DockPanel] = side as OtherSide;
+    }
+    if (Object.keys(sides).length) out.sides = sides;
+  }
+  if (v.panes && typeof v.panes === "object") {
+    const panes: Partial<Record<OtherSide, DockPane>> = {};
+    for (const [side, pane] of Object.entries(v.panes as Record<string, unknown>)) {
+      if (!OTHER_SIDES.has(side) || !pane || typeof pane !== "object") continue;
+      const p = pane as Record<string, unknown>;
+      const panel = typeof p.panel === "string" && PANEL_SET.has(p.panel) && tabs.includes(p.panel as DockPanel) && out.sides?.[p.panel as DockPanel] === side ? (p.panel as DockPanel) : null;
+      panes[side as OtherSide] = { open: p.open === true && panel !== null, panel };
+    }
+    if (Object.keys(panes).length) out.panes = panes;
+  }
+  return out;
+}
+
+/** The other panes' sizes, as stored. */
+export function parseSizes(raw: string | null): Partial<Record<OtherSide, number>> {
+  try {
+    const said = raw ? JSON.parse(raw) : null;
+    const out: Partial<Record<OtherSide, number>> = {};
+    for (const side of ["left", "bottom", "top"] as const) {
+      const n = Number(said?.[side]);
+      if (Number.isFinite(n) && n > 0) out[side] = n;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Minimized panels as kept: known panels, known corners, none that is
+ * also a tab, none twice, MAX_MINIMIZED at most. */
+function cleanMinimized(raw: unknown, tabs: readonly DockPanel[]): DockMini[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DockMini[] = [];
+  for (const m of raw) {
+    const panel = m && typeof m === "object" ? (m as Record<string, unknown>).panel : null;
+    const corner = m && typeof m === "object" ? (m as Record<string, unknown>).corner : null;
+    if (typeof panel !== "string" || !PANEL_SET.has(panel) || tabs.includes(panel as DockPanel)) continue;
+    if (typeof corner !== "string" || !DOCK_CORNERS.includes(corner as DockCorner)) continue;
+    if (out.some((o) => o.panel === panel)) continue;
+    out.push({ panel: panel as DockPanel, corner: corner as DockCorner });
+  }
+  return out.slice(0, MAX_MINIMIZED);
+}
+
+export function parseDock(raw: string | null, width: string | null, legacyWidth: string | null = null, sizes: string | null = null): DockState {
   let saved: Record<string, unknown> = {};
   try {
     const parsed = raw ? JSON.parse(raw) : null;
@@ -215,16 +552,33 @@ export function parseDock(raw: string | null, width: string | null, legacyWidth:
     const docs = (Array.isArray(v.docs) ? v.docs : []).map(cleanDoc).filter((d): d is DockDoc => d !== null).slice(-MAX_DOCS);
     const panel = typeof v.panel === "string" && PANEL_SET.has(v.panel) ? (v.panel as DockPanel) : null;
     const doc = typeof v.doc === "string" && docs.some((d) => d.id === v.doc) ? v.doc : (docs[docs.length - 1]?.id ?? null);
-    places[key] = { open: v.open === true && panel !== null, panel, docs, doc, at: typeof v.at === "number" ? v.at : 0 };
+    // a place kept before there were tabs had one: the panel it showed
+    const said = Array.isArray(v.tabs) ? v.tabs.filter((t): t is DockPanel => typeof t === "string" && PANEL_SET.has(t)) : panel ? [panel] : [];
+    const tabs = [...new Set(panel ? withTab(said, panel) : said)];
+    const placed = cleanSides(v, tabs);
+    // the right pane shows a panel only while it is on the right
+    const right = panel && !placed.sides?.[panel] ? panel : null;
+    const minimized = cleanMinimized(v.minimized, tabs);
+    places[key] = {
+      open: v.open === true && right !== null,
+      panel: right,
+      tabs,
+      docs,
+      doc,
+      at: typeof v.at === "number" ? v.at : 0,
+      ...placed,
+      ...(minimized.length ? { minimized } : {}),
+    };
   }
   const n = Number(width ?? legacyWidth);
-  return { places: forgetOldest(places), width: Number.isFinite(n) && n > 0 ? n : DOCK_SIZE.fallback };
+  return { places: forgetOldest(places), width: Number.isFinite(n) && n > 0 ? n : DOCK_SIZE.fallback, sizes: parseSizes(sizes) };
 }
 
 export function saveDock(storage: Storage | undefined, state: DockState): void {
   try {
     storage?.setItem(DOCK_KEY, JSON.stringify(state.places));
     storage?.setItem(DOCK_WIDTH_KEY, String(Math.round(state.width)));
+    storage?.setItem(DOCK_SIZES_KEY, JSON.stringify(state.sizes ?? {}));
   } catch {
     /* storage refused: the dock still works for this window */
   }
@@ -237,7 +591,12 @@ const local = (): Storage | undefined => (typeof localStorage === "undefined" ? 
 function load(): DockState {
   const storage = local();
   try {
-    return parseDock(storage?.getItem(DOCK_KEY) ?? null, storage?.getItem(DOCK_WIDTH_KEY) ?? null, storage?.getItem(LEGACY_BROWSER_WIDTH_KEY) ?? null);
+    return parseDock(
+      storage?.getItem(DOCK_KEY) ?? null,
+      storage?.getItem(DOCK_WIDTH_KEY) ?? null,
+      storage?.getItem(LEGACY_BROWSER_WIDTH_KEY) ?? null,
+      storage?.getItem(DOCK_SIZES_KEY) ?? null,
+    );
   } catch {
     return { places: {}, width: DOCK_SIZE.fallback };
   }
@@ -258,20 +617,145 @@ function commit(next: DockState) {
   for (const listener of listeners) listener();
 }
 
+/** The keyboard is in a field of the dock (marked data-side-dock), or in a
+ * terminal's screen there, which xterm reads through a textarea. */
+function typingInDock(): boolean {
+  if (typeof document === "undefined") return false;
+  const el = document.activeElement as HTMLElement | null;
+  if (!el?.closest?.("[data-side-dock]")) return false;
+  return el.isContentEditable || el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
+}
+
+// What an agent's work opened and is still on screen, and what the person
+// put away after it did, by conversation, with the turn it was put away
+// in. For this window only: a new day, or a restart, asks again.
+const revealed = new Map<string, DockPanel>();
+const declined = new Map<string, Map<DockPanel, string>>();
+// The turn each conversation is on, as the conversation on screen says
+// it (noteTurn): the id of the person's message that started it.
+const turns = new Map<string, string>();
+
+/** The person did something to the dock of this conversation: if what an
+ * agent's work opened is going out of sight, that is a no to it. */
+function byHand(key: string, next: DockPlace, picked?: DockPanel) {
+  const opened = revealed.get(key);
+  if (picked && shownAnywhere(next, picked)) declined.get(key)?.delete(picked);
+  if (!opened) return;
+  if (!shownAnywhere(next, opened)) {
+    revealed.delete(key);
+    declined.set(key, (declined.get(key) ?? new Map()).set(opened, turns.get(key) ?? ""));
+  }
+}
+
+/** A change the person made, judged by byHand, then kept. */
+function byPerson(key: string, next: DockState, picked?: DockPanel) {
+  byHand(key, placeIn(next, key), picked);
+  commit(next);
+}
+
+/** Something to bring forward inside a panel an agent asked for: a file
+ * at a line, a page, one of its terminal tabs. */
+export type DockTarget =
+  | { kind: "doc"; botId: string; name: string; mime: string; size: number; line?: number }
+  | { kind: "page"; url: string }
+  | { kind: "terminal"; id: string }
+  | { kind: "change"; path: string; line?: number };
+
+/** `bloks dock show`, as the server sends it to every window. */
+export interface DockAsk {
+  botId: string;
+  threadId: string;
+  panel: DockPanel;
+  target?: DockTarget;
+}
+
+/** The newest ask in each conversation, and what it named in its panel,
+ * for that panel to act on once; `n` tells one ask from the next. */
+export interface DockFocus {
+  panel: DockPanel;
+  target?: DockTarget;
+  n: number;
+}
+const focus = new Map<string, DockFocus>();
+let focusCount = 0;
+/** Asks for a conversation that was not on screen, kept a while for when
+ * it is: an agent asking from a chat the person has just left. */
+const pending = new Map<string, { ask: DockAsk; at: number }>();
+export const PENDING_ASK_MS = 10 * 60_000;
+/** The panels a conversation can show, as the one on screen last said. */
+let offeredNow: readonly DockPanel[] = DOCK_PANELS;
+
 export const dock = {
   get: read,
   current: () => current,
+  /** An agent started using a panel in the conversation on screen: shown
+   * there if mayReveal says so. Says whether it was. */
+  reveal(panel: DockPanel, width = typeof window === "undefined" ? 0 : window.innerWidth): boolean {
+    const key = current;
+    if (!key) return false;
+    const room = { width, typingInDock: typingInDock(), declined: Boolean(declined.get(key)?.has(panel)) };
+    if (!mayReveal(key, placeIn(read(), key), panel, room)) return false;
+    commit(showPanel(read(), key, panel));
+    revealed.set(key, panel);
+    return true;
+  },
+  /**
+   * An agent asked for a panel on purpose (`bloks dock show`). Only the
+   * conversation it is answering, and only by mayShow; one that is not on
+   * screen keeps the ask for when it is. Says whether it was shown.
+   */
+  ask(ask: DockAsk, width = typeof window === "undefined" ? 0 : window.innerWidth): boolean {
+    const key = chatKey(ask.botId, ask.threadId);
+    if (key !== current) {
+      pending.set(key, { ask, at: Date.now() });
+      return false;
+    }
+    pending.delete(key);
+    if (!offeredNow.includes(ask.panel)) return false;
+    const turn = turns.get(key) ?? "";
+    const room = { width, typingInDock: typingInDock(), declinedIn: declined.get(key)?.get(ask.panel), turn };
+    if (!mayShow(key, placeIn(read(), key), room)) return false;
+    declined.get(key)?.delete(ask.panel);
+    focus.set(key, { panel: ask.panel, ...(ask.target ? { target: ask.target } : {}), n: ++focusCount });
+    const next = ask.target?.kind === "doc"
+      ? openDoc(read(), key, { botId: ask.target.botId, name: ask.target.name, mime: ask.target.mime, size: ask.target.size })
+      : showPanel(read(), key, ask.panel);
+    commit(next);
+    revealed.set(key, ask.panel);
+    return true;
+  },
+  /** What an agent last asked to bring forward in this conversation. */
+  focus: (key: string): DockFocus | null => focus.get(key) ?? null,
+  /** Said by the conversation on screen as it draws: the turn it is on
+   * and the panels it offers. */
+  noteTurn(key: string, turn: string, offered?: readonly DockPanel[]) {
+    turns.set(key, turn);
+    if (offered && key === current) offeredNow = offered;
+  },
   /** Said by the conversation on screen as it draws. */
   setCurrent(key: string) {
     if (current === key) return;
     current = key;
     for (const listener of listeners) listener();
+    const waiting = pending.get(key);
+    if (!waiting) return;
+    pending.delete(key);
+    if (Date.now() - waiting.at < PENDING_ASK_MS) queueMicrotask(() => dock.ask(waiting.ask));
   },
-  show: (key: string, panel: DockPanel) => commit(showPanel(read(), key, panel)),
-  hide: (key: string) => commit(hideDock(read(), key)),
-  toggle: (key: string, offered: readonly DockPanel[]) => commit(toggleDock(read(), key, offered)),
-  drop: (key: string, panel: DockPanel) => commit(dropPanel(read(), key, panel)),
-  openDoc: (key: string, doc: Omit<DockDoc, "id">) => commit(openDoc(read(), key, doc)),
+  show: (key: string, panel: DockPanel) => byPerson(key, showPanel(read(), key, panel), panel),
+  hide: (key: string, side: DockSide = "right") => byPerson(key, hideDock(read(), key, Date.now(), side)),
+  toggle: (key: string, offered: readonly DockPanel[]) => byPerson(key, toggleDock(read(), key, offered), placeIn(toggleDock(read(), key, offered), key).panel ?? undefined),
+  closeTab: (key: string, panel: DockPanel) => byPerson(key, closeTab(read(), key, panel)),
+  minimize: (key: string, panel: DockPanel) => commit(minimizeTab(read(), key, panel)),
+  restore: (key: string, panel: DockPanel) => byPerson(key, restoreTab(read(), key, panel), panel),
+  dismissMini: (key: string, panel: DockPanel) => commit(dismissMini(read(), key, panel)),
+  moveMini: (key: string, panel: DockPanel, corner: DockCorner) => commit(moveMini(read(), key, panel, corner)),
+  /** A tab moved to another side, by the person. */
+  move: (key: string, panel: DockPanel, side: DockSide) => byPerson(key, moveTab(read(), key, panel, side), panel),
+  /** A side pane's width (left) or height (top, bottom), on this device. */
+  setSize: (side: OtherSide, size: number) => commit({ ...read(), sizes: { ...read().sizes, [side]: size } }),
+  drop: (key: string, panel: DockPanel) => byPerson(key, dropPanel(read(), key, panel)),
+  openDoc: (key: string, doc: Omit<DockDoc, "id">) => byPerson(key, openDoc(read(), key, doc), "docs"),
   selectDoc: (key: string, id: string) => commit(selectDoc(read(), key, id)),
   closeDoc: (key: string, id: string) => commit(closeDoc(read(), key, id)),
   setWidth: (width: number) => commit({ ...read(), width }),
@@ -285,6 +769,12 @@ function subscribe(listener: () => void) {
 /** The whole dock state, for the dock itself. */
 export function useDockState(): DockState {
   return useSyncExternalStore(subscribe, read, read);
+}
+
+/** What an agent last asked to bring forward in this conversation's
+ * dock, for the panel it is in to act on (each `n` once). */
+export function useDockFocus(key: string): DockFocus | null {
+  return useSyncExternalStore(subscribe, () => focus.get(key) ?? null, () => focus.get(key) ?? null);
 }
 
 /** The conversation on screen's key, or null before one has drawn. */
