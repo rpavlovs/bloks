@@ -13,6 +13,7 @@ import { DATA_DIR } from "./config.ts";
 import { compactedNotice, readingFor, type Reading } from "./context.ts";
 import { newId, type ModelSelection, type ThreadId } from "./contracts.ts";
 import { readGoal, type Goal } from "./goals.ts";
+import { withNotice } from "./telegram-notices.ts";
 
 export type BlokColor =
   | "green"
@@ -278,6 +279,18 @@ export interface Message {
   /** A completed fresh-session reset: persistent transcript information,
    * not a warning, reply, or new attention. */
   sessionReset?: boolean;
+  /** Server-created. Words an agent started with no other agent named as
+   * their sender: its own to itself, or a job one posted on the board. They
+   * carry no `from` and no `agent` note, and are never the person's words,
+   * however they read (server/model-instructions.ts). Never read from a
+   * client body. */
+  selfSent?: true;
+  /** Server-written, on the owner's own message: what an agent did with it
+   * as an instruction to change agents' models (server/model-instructions.ts),
+   * which agent and when, and the answer it got. One use per message: a
+   * second call answers this again and changes nothing. Never read from a
+   * client body. */
+  modelInstruction?: { botId: string; at: number; status: number; result: Record<string, unknown> };
   /** Which person wrote a user message in a shared room: a person id from
    * server/people.ts. Absent means the owner, which is every message
    * written before rooms could be shared. */
@@ -328,6 +341,10 @@ export interface Message {
   /** Said in one of the room's topics (server/room-topics.ts), not its
    * main stream. */
   topicId?: string;
+  /** Moved from the main stream into its topic, by the room's lead or the
+   * owner (server/room-topics.ts): who moved it ("owner", a person's id or
+   * "agent:<id>") and when. Said in the main stream too. */
+  moved?: { by: string; at: number };
   /** artifact messages: a file the agent saved to its deliverables dir */
   artifact?: { name: string; mime: string; size: number };
   /** Sent while the lane was busy; drains into the next turn. Not part
@@ -567,6 +584,11 @@ export interface TaskRecord {
   /** A person used a separate session. The next owner turn receives the
    * bounded conversation so it learns that exchange without resuming it. */
   telegramExchangePending?: boolean;
+  /** What Bloks said in the owner's paired Telegram chat after this
+   * lane's turns, waiting for the owner's next turn here
+   * (server/telegram-notices.ts). Never a turn of its own, and never the
+   * owner's words. */
+  telegramNotices?: import("./telegram-notices.ts").TelegramNotice[];
   createdAt: number;
   /** Mail from senders the owner has not listed is answered here, and
    * nothing of the owner's runs here unasked (drainMail in
@@ -1314,6 +1336,25 @@ export class Store {
     if (!found || Boolean(found.task.telegramExchangePending) === pending) return;
     if (pending) found.task.telegramExchangePending = true;
     else delete found.task.telegramExchangePending;
+    this.saveBots();
+  }
+
+  addTelegramNotice(threadId: string, notice: import("./telegram-notices.ts").TelegramNotice) {
+    const found = this.taskByThread(threadId);
+    if (!found) return;
+    found.task.telegramNotices = withNotice(found.task.telegramNotices, notice);
+    this.saveBots();
+  }
+
+  /** Lets go of these notices, and only these: one said meanwhile stays. */
+  dropTelegramNotices(threadId: string, ids: readonly string[]) {
+    const found = this.taskByThread(threadId);
+    if (!found?.task.telegramNotices?.length || !ids.length) return;
+    const gone = new Set(ids);
+    const left = found.task.telegramNotices.filter((notice) => !gone.has(notice.id));
+    if (left.length === found.task.telegramNotices.length) return;
+    if (left.length) found.task.telegramNotices = left;
+    else delete found.task.telegramNotices;
     this.saveBots();
   }
 

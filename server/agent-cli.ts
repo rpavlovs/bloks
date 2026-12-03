@@ -168,6 +168,11 @@ export const RULES: Rule[] = [
   { method: "POST", path: "/api/agent/models/proposals", why: "propose changing the engine and model of named agents, on one card the owner answers with Apply or Keep; nothing changes until they apply it, and then all of it or none" },
   { method: "GET", path: "/api/agent/models/proposals/:id", why: "wait for the owner's answer to model changes it proposed" },
   { method: "DELETE", path: "/api/agent/models/proposals/:id", why: "withdraw model changes of its own the owner has not answered, closing the card with nothing changed" },
+  // The owner's own instruction to change models, carried out with no
+  // card (server/model-instructions.ts). The credential names a message
+  // and nothing more: the server reads the owner's words as stored and
+  // decides what changes, so an agent cannot widen, reuse or invent one.
+  { method: "POST", path: "/api/agent/models/instruction", why: "carry out the owner's own instruction in this conversation to change agents' primary models on the engines they are on, read and checked by the server from the owner's message" },
   // The goal the person set for the conversation this turn runs in, if
   // any. Reading only: a goal starts turns unattended and can run a
   // command on the person's computer, so setting one is theirs alone,
@@ -177,7 +182,7 @@ export const RULES: Rule[] = [
   // and how exactly (server/location.ts). Reading only, and only in the
   // owner's own conversations: the route refuses the rest. The report
   // itself, and forgetting it, are the person's (NEVER below).
-  { method: "GET", path: "/api/agent/location", why: "read where the person's iPhone last placed them, how long ago and how exactly, or ask it for a fresh reading" },
+  { method: "GET", path: "/api/agent/location", why: "read where the person's phone last placed them, how long ago and how exactly, or ask it for a fresh reading" },
   // The browser inside the Bloks window, signed in as the owner, which
   // the person watches and can take over (server/app-browser.ts). The
   // route refuses any turn the owner did not start, a site the workspace
@@ -185,6 +190,16 @@ export const RULES: Rule[] = [
   // says yes on a card. Not counted against the turn's changes: a page
   // takes dozens of steps, and none of them changes the workspace.
   { method: "GET", path: "/api/agent/browser", why: "see the Bloks browser's tabs, who has it, its site rules and its downloads" },
+  // A panel of the side dock brought in front of the person, in the
+  // conversation this turn answers (`bloks dock show`, GitHub 522).
+  { method: "POST", path: "/api/agent/dock", why: "bring a panel of the side dock in front of the person in this conversation: a file of yours at a line, a page, one of your terminal tabs, the changes, the timeline" },
+  // The agent's own terminal tabs: a long-running command in a tab of
+  // its own beside the chat, read back and stopped. Never the person's
+  // tabs: the routes list and reach only tabs this agent started.
+  { method: "GET", path: "/api/agent/terminals", why: "list the terminal tabs you started yourself" },
+  { method: "POST", path: "/api/agent/terminals", why: "start a long-running command in a terminal tab of your own beside the chat, approved like any command you run" },
+  { method: "GET", path: "/api/agent/terminals/:id", why: "read the recent output of a terminal tab you started" },
+  { method: "DELETE", path: "/api/agent/terminals/:id", why: "stop and close a terminal tab you started" },
   { method: "POST", path: "/api/agent/browser", why: "browse in the Bloks browser while the person watches: open, read, snapshot, click, type, select, scroll, wait, screenshot, switch tabs and answer a page's dialogs" },
 
   // Who is here, so an agent can address someone by name rather than
@@ -223,6 +238,10 @@ export const RULES: Rule[] = [
   // which agents work in it, its folder and its branch are the person's.
   { method: "POST", path: "/api/bloks/:room/topics", why: "open a topic in a room it leads, by its title and category" },
   { method: "PATCH", path: "/api/bloks/:room/topics/:id", why: "close or reopen a topic in a room it leads" },
+  // and moving a person's message from the main stream into a topic, or
+  // into one it opens for it: the lead only, while the owner lets it,
+  // which the route checks and says in the room
+  { method: "POST", path: "/api/bloks/:room/topics/move", why: "move a person's message from the main stream of a room it leads into a topic, when the owner lets it" },
 
   // Getting a colleague, and somewhere to work with them.
   { method: "POST", path: "/api/bots", why: "hire a teammate" },

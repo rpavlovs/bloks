@@ -22,7 +22,8 @@
 //
 // A lane names itself from the first words of its first message, which
 // often say nothing about what it became. A double click renames it.
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useFadeScroll } from "@/lib/fadeScroll";
 import { Plus } from "@/components/icons";
 import { X } from "@/components/icons";
 import { cn } from "@/lib/cn";
@@ -200,12 +201,37 @@ export function TaskStrip({
   // meets the band on each side (.tab-joined in styles.css). Thin lines
   // part the others, except beside the open tab, where the curve does.
   const activeIndex = tasks.findIndex((t) => t.id === activeId);
+  // past its room it scrolls sideways, with no scrollbar, and fades on the
+  // side with more (src/lib/fadeScroll.ts)
+  const strip = useRef<HTMLDivElement>(null);
+  const fade = useFadeScroll(strip, activeId);
+  // how far the open tab sits from the strip's start, for its outline's
+  // foot to reach back to the sidebar (.tab-outline in styles.css)
+  const [reach, setReach] = useState(0);
+  useLayoutEffect(() => {
+    const box = strip.current;
+    if (!box) return;
+    const measure = () => {
+      const tab = box.querySelector<HTMLElement>("[role=tab][aria-selected=true]");
+      setReach(tab ? Math.max(0, Math.round(tab.getBoundingClientRect().left - box.getBoundingClientRect().left)) : 0);
+    };
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(box);
+    box.addEventListener("scroll", measure, { passive: true });
+    return () => {
+      watch.disconnect();
+      box.removeEventListener("scroll", measure);
+    };
+  }, [activeId, tasks.length]);
   return (
     <div
+      ref={strip}
+      style={fade}
       role="tablist"
       aria-label={t("taskStrip.conversations")}
       className={cn(
-        "flex shrink-0 items-end gap-0 overflow-x-auto max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden",
+        "flex shrink-0 items-end gap-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
         inTitleBar ? "h-full min-w-0 flex-1 pt-1.5 pr-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "h-[38px] bg-tab-strip px-3 pt-1.5 md:px-4",
       )}
     >
@@ -260,6 +286,13 @@ export function TaskStrip({
                 : "text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground",
             )}
           >
+            {/* the sidebar edge's colours carried up its side and round its
+                corner, fading along its top (styles.css, .tab-outline) */}
+            {active && (
+              <span aria-hidden className="tab-outline" style={{ "--reach": `${reach}px` } as CSSProperties}>
+                <span />
+              </span>
+            )}
             <LaneMark state={task.state} unread={task.unread} />
             <span className={cn("min-w-0 flex-1 truncate", active && "font-medium")}>{task.title}</span>
             {task.context && ((measuredContext(task.context) && task.context.fraction >= RING_FROM) || task.context.summarised) && (

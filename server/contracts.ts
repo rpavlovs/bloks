@@ -362,6 +362,12 @@ export interface SendTurnInput {
    * takes such rules (Claude Code) passes them on; a shell the person
    * approves is not held by them, which the documentation says. */
   deniedDirs?: string[];
+  /** The only folders this turn's own file tools may write in, for a turn
+   * in a room topic with a folder (server/room-topics.ts, folderHold).
+   * Claude Code holds its Write, Edit, MultiEdit and NotebookEdit to them
+   * with a hook (server/topic-folder-hook.ts); the server passes this only
+   * to a turn that engine can hold, and says so to the agent either way. */
+  writeOnly?: string[];
   /** Extra environment for the process this turn runs in, where there is
    * one. This is how a turn's own credential reaches the agent: a driver
    * that runs a CLI merges it into the child's environment, and a driver
@@ -503,8 +509,12 @@ export interface ProviderAdapter {
    * mid-turn leaves it out and everything waits for the next turn.
    * onDispatch, when supplied for a reserved report, runs immediately before
    * the physical write. Errors after that attempt must propagate, not fall back.
+   * onUnread, at most once, is the turn ending before the engine read
+   * words it took: an engine that names what it reads (Claude Code's
+   * receipts) says so, and the harness carries them to the next turn.
+   * One that cannot tell never calls it.
    */
-  steerTurn?(threadId: ThreadId, text: string, options?: { skillNames?: string[]; onAccepted?: (turnId: string) => void; onDispatch?: () => void }): Promise<boolean>;
+  steerTurn?(threadId: ThreadId, text: string, options?: { skillNames?: string[]; onAccepted?: (turnId: string) => void; onDispatch?: () => void; onUnread?: () => void }): Promise<boolean>;
   /** Preparation-bound steering distinguishes refusal from an outcome
    * that may have reached the engine but has no matching receipt. */
   steerPrepared?(threadId: ThreadId, expectedTurnId: TurnId, text: string, options: { skillNames?: string[]; onDispatch: () => void; onAcceptedLate?: () => void }): Promise<"accepted" | "refused" | "uncertain">;
@@ -611,8 +621,13 @@ export interface ModelCatalog {
   default: string;
   /** codexFast: whether Codex offers Fast for the model, where it said.
    * efforts: the effort levels the engine listed for the model, where it
-   * said; a model without them has the engine's own (server/effort.ts). */
-  options: Array<{ id: string; label: string; codexFast?: boolean; efforts?: import("./effort.ts").Effort[] }>;
+   * said; a model without them has the engine's own (server/effort.ts).
+   * successor: the model that replaces this one on this engine, where
+   * Bloks has it on good authority: the engine's own list says so (Codex's
+   * `upgrade`), or a pair kept with a list that ships with Bloks. Never
+   * guessed from a name or a family alias. "Upgrade to the new version"
+   * (server/model-instructions.ts) follows it and nothing else. */
+  options: Array<{ id: string; label: string; codexFast?: boolean; efforts?: import("./effort.ts").Effort[]; successor?: string }>;
   /** When the engine last reported the list, so an old answer about Fast
    * is not taken as current. */
   checkedAt?: number;
@@ -647,6 +662,10 @@ export interface ProviderInstance {
    * an endpoint whose list could not be had. Only an engine that fetches
    * its list has it. */
   refreshCatalog?(): Promise<void>;
+  /** Tells the harness each time a catalog the engine reads again on its
+   * own (as an account gains or loses models) has changed,
+   * so the picker shows it without a reload. Returns the unsubscribe. */
+  onCatalogChange?(listener: () => void): () => void;
   /** Read-only native skill discovery. Paths are server-only. */
   skills?(cwd: string): Promise<import("./codex-skills.ts").CodexSkill[] | null>;
   snapshot(): Promise<ProviderSnapshot>;

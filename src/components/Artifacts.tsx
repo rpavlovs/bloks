@@ -32,11 +32,13 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
 import { modKey } from "@/lib/thisComputer";
 import { destination } from "@/lib/attachments";
-import { artifactHref, fileBase, fileTarget, openFailure, tooLargeHere, viewerFor, type Viewer } from "@/lib/sharedFile";
+import { artifactHref, failureActions, failureKind, fileBase, fileTarget, openFailure, tooLargeHere, viewerFor, type FailureKind, type Viewer } from "@/lib/sharedFile";
+import { useRequestShare } from "@/lib/shareRequest";
 import { formatNumber, t } from "@/lib/i18n";
 import { FOLLOW_MS, followAnswer, tagOfEtag, UNSEEN, type Seen, type VersionAnswer } from "@/lib/followFile";
 import { usePageVisible } from "@/lib/pageVisible";
 import { useDockHost } from "@/components/dock/context";
+import { NumberedText } from "@/components/dock/NumberedText";
 
 type ArtifactMeta = NonNullable<Message["artifact"]>;
 
@@ -303,7 +305,7 @@ export function ArtifactViewer({
 
 /**
  * The viewer itself, in a dialog over the chat or in the side dock beside
- * it (dock/DocsPanel.tsx). Docked, it keeps its place while another
+ * it (dock/FilesPanel.tsx). Docked, it keeps its place while another
  * document is in front, since it stays drawn, and asks after newer
  * versions only while it is the one shown.
  */
@@ -314,11 +316,15 @@ export function ArtifactView({
   docked = false,
   active = true,
   onExpand,
+  line,
 }: {
   botId: string;
   artifact: ArtifactMeta;
   onClose: () => void;
   docked?: boolean;
+  /** A line to open a text file at, with a number that tells one ask for
+   * it from the next (`bloks dock show docs <file> --line`). */
+  line?: { at: number; n: number };
   /** Docked: the same file in the larger viewer over the chat. */
   onExpand?: () => void;
   /** Shown now: a docked one behind another asks the server nothing. */
@@ -759,7 +765,9 @@ export function ArtifactView({
             ))}
           {viewer === "markdown" &&
             (text !== null ? (
-              source ? (
+              line ? (
+                <NumberedText text={text} line={line.at} nonce={line.n} />
+              ) : source ? (
                 <pre className="size-full overflow-auto whitespace-pre-wrap bg-background p-5 font-mono text-body leading-relaxed text-foreground">
                   {text}
                 </pre>
@@ -775,9 +783,13 @@ export function ArtifactView({
             ))}
           {viewer === "text" &&
             (text !== null ? (
-              <pre className="size-full overflow-auto whitespace-pre-wrap bg-background p-5 font-mono text-body leading-relaxed text-foreground">
-                {text}
-              </pre>
+              line ? (
+                <NumberedText text={text} line={line.at} nonce={line.n} />
+              ) : (
+                <pre className="size-full overflow-auto whitespace-pre-wrap bg-background p-5 font-mono text-body leading-relaxed text-foreground">
+                  {text}
+                </pre>
+              )
             ) : (
               !error && <div className="p-6 text-body text-muted-foreground">{t("common.loading")}</div>
             ))}
@@ -805,14 +817,17 @@ type Opening =
   | { phase: "idle" }
   | { phase: "opening" }
   | { phase: "open"; botId: string; artifact: ArtifactMeta }
-  | { phase: "failed"; message: string };
+  | { phase: "failed"; message: string; kind: FailureKind };
 
 /**
  * A link in a reply that is a file rather than a page: the route a shared
  * file is served at, or the path the agent saved it to. Either way the
  * server says what it is (GET /api/artifacts/resolve), and it opens in the
  * same viewer as the file's card. A path that is not a shared file says
- * so and how to get it shared, instead of being a link that does nothing.
+ * so and how to get it shared, instead of being a link that does nothing:
+ * in the owner's own chat, Request share writes the ask into the composer
+ * for them to send (GitHub 543). Try again is only for a way there that
+ * failed for now; asking again for a file nobody shared changes nothing.
  */
 export function SharedFileLink({
   href,
@@ -825,6 +840,7 @@ export function SharedFileLink({
 }) {
   const [opening, setOpening] = useState<Opening>({ phase: "idle" });
   const host = useDockHost();
+  const requestShare = useRequestShare();
   const target = fileTarget(href);
   const open = useCallback(async () => {
     setOpening({ phase: "opening" });
@@ -832,9 +848,11 @@ export function SharedFileLink({
       const res = await fetch(`/api/artifacts/resolve?path=${encodeURIComponent(href)}`);
       const body = await res.json().catch(() => ({}) as Record<string, unknown>);
       if (!res.ok || !body.artifact) {
+        const kind = failureKind(res.ok ? 404 : res.status, body);
         setOpening({
           phase: "failed",
-          message: openFailure(res.status, typeof body.error === "string" ? body.error : undefined),
+          kind,
+          message: kind === "not-shared" ? t("sharedFile.notShared") : openFailure(res.status, typeof body.error === "string" ? body.error : undefined),
         });
         return;
       }
@@ -846,9 +864,10 @@ export function SharedFileLink({
         setOpening({ phase: "open", ...found });
       }
     } catch {
-      setOpening({ phase: "failed", message: openFailure(0) });
+      setOpening({ phase: "failed", kind: "temporary", message: openFailure(0) });
     }
   }, [href, host]);
+  const actions = opening.phase === "failed" ? failureActions(opening.kind, Boolean(requestShare)) : null;
 
   return (
     <>
@@ -873,12 +892,30 @@ export function SharedFileLink({
         <Dialog open onOpenChange={(isOpen) => !isOpen && setOpening({ phase: "idle" })}>
           <DialogContent className="max-w-[420px] gap-3 p-5">
             <DialogTitle className="text-ui">{t("artifacts.couldntOpenThisFile")}</DialogTitle>
-            <div className="text-body leading-relaxed text-muted-foreground">{opening.message}</div>
+            <div className="text-body leading-relaxed text-muted-foreground">
+              {opening.message}
+              {opening.kind === "not-shared" && ` ${actions?.requestShare ? t("sharedFile.requestShareHint") : t("sharedFile.askToShare")}`}
+            </div>
             <div className="break-all font-mono text-small text-muted-foreground/80">{href}</div>
             <div className="flex justify-end gap-2">
-              <Button size="sm" variant="secondary" onClick={() => void open()}>
-                {t("common.tryAgain")}
-              </Button>
+              {actions?.tryAgain && (
+                <Button size="sm" variant="secondary" onClick={() => void open()}>
+                  {t("common.tryAgain")}
+                </Button>
+              )}
+              {actions?.requestShare && requestShare && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    // into the composer only: the owner reads it and sends it
+                    requestShare(href);
+                    setOpening({ phase: "idle" });
+                  }}
+                >
+                  {t("sharedFile.requestShare")}
+                </Button>
+              )}
               <Button size="sm" onClick={() => setOpening({ phase: "idle" })}>
                 {t("common.close")}
               </Button>

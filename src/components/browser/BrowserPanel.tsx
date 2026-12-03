@@ -20,26 +20,57 @@
 // there is no browser, only news of the Mac's: a strip in the agent's
 // conversation, with a small live picture when the Mac can send one.
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { api, useStore } from "@/state/store";
+import { api, useOptionalStore } from "@/state/store";
 import { cn } from "@/lib/cn";
 import {
   ArrowLeft,
   ArrowRight,
-  Download,
+  Bot,
+  Camera,
+  Check,
+  Copy,
   ExternalLink,
   File as FileIcon,
   FolderOpen,
   Globe,
   Hand,
+  History,
   Keyboard,
   Loader2,
-  Lock,
   MessageSquare,
+  MoreHorizontal,
+  Play,
   Plus,
+  Puzzle,
   RotateCw,
+  Server,
+  Trash2,
+  ViewportLaptop,
+  ViewportMonitor,
+  ViewportPhone,
+  ViewportResponsive,
+  ViewportTablet,
+  Settings,
+  SquareTerminal,
   X,
 } from "@/components/icons";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { confirm } from "@/components/ui/confirm";
+import { Tip } from "@/components/ui/tooltip";
+import { MINI_BUTTON } from "@/components/dock/MiniDock";
+import { fitIn, setViewport, sizeWords, useViewport, viewportOf, VIEWPORTS, type ViewportPreset } from "@/lib/browserViewport";
 import { toast } from "@/components/ui/toast";
 import { AgentAvatar } from "@/components/Avatar";
 import { HeaderButton } from "@/components/terminal/TerminalMenus";
@@ -73,11 +104,20 @@ import {
 } from "@/lib/appBrowser";
 import { t } from "@/lib/i18n";
 import { sameAddress } from "@/lib/mentions";
+import { tabsInScope, type TabScope } from "@/lib/dockActivity";
+import { noteRecent, parseRecent, previewsFrom, RECENT_KEY } from "@/lib/previews";
+import type { TerminalInfo } from "@/lib/useTerminalStream";
 import { screenInput, type InputSender } from "./screenInput";
+import { appExtensions, ExtensionsMenu, serverExtensions } from "./ExtensionsMenu";
+import type { ExtensionViewState } from "@/lib/browserExtensions";
 
 /** The server's word on the browser, for a page that does not have the
  * app's own; its "browser.app" frames keep it fresh after this. */
 const loadFromServer = () => api("/api/browser");
+
+/** The browser's state asked for again: for a window of its own, which
+ * hears no events from a server's browser and asks on a timer instead. */
+export const refreshBrowserState = () => refreshBrowser(loadFromServer);
 
 /** The browser's state, wherever this page is. */
 export function useBrowserState(): AppBrowserState | null {
@@ -101,7 +141,8 @@ const failed = (error: unknown) => {
 
 /** What the person does in the panel: asked of the app for its own
  * browser, of the server for one it keeps. */
-const act = (action: BrowserDo, arg?: string | DialogAnswer) =>
+/** Something done to the Bloks browser: a page, a tab, the wheel. */
+export const act = (action: BrowserDo, arg?: string | DialogAnswer) =>
   browserHome() === "server"
     ? api("/api/browser/do", { method: "POST", body: JSON.stringify({ action, ...(arg === undefined ? {} : { arg }) }) }).then(said, failed)
     : (window.bloks?.browserDo?.(action, arg) ?? Promise.resolve(null)).then(said, failed);
@@ -175,20 +216,67 @@ function useSomethingOver(panel: HTMLElement | null, watching: boolean): boolean
  * keeps. `shown` is false while the dock is being resized or another panel
  * is in front, and the app's page view is then put out of sight.
  */
-export function DockedBrowser({ shown, botNames }: { shown: boolean; botNames?: Record<string, string> }) {
+export function DockedBrowser({
+  shown,
+  botNames,
+  agent,
+  flat = false,
+}: {
+  shown: boolean;
+  botNames?: Record<string, string>;
+  /** The chat's agent, whose tabs the strip can be narrowed to. */
+  agent?: { id: string; name: string };
+  /** The dock's strip draws each page as a tab of its own: no strip here. */
+  flat?: boolean;
+}) {
   const { home } = useBrowserWhere();
   // a server's browser may have come to be since the page loaded
   useEffect(() => {
     if (shown) refreshBrowser(loadFromServer);
   }, [shown]);
   if (home !== "own" && home !== "server") return null;
-  return <BrowserPanel resizing={!shown} botNames={botNames} onServer={home === "server"} />;
+  return <BrowserPanel resizing={!shown} botNames={botNames} onServer={home === "server"} agent={agent} flat={flat} />;
 }
 
-function BrowserPanel({ resizing, botNames, onServer }: { resizing: boolean; botNames?: Record<string, string>; onServer: boolean }) {
+// Every tab, or only the chat's agent's (tabsInScope), kept on this device
+// like the dock's width: it is about how this screen is used.
+const SCOPE_KEY = "bloks-browser-scope";
+export function useTabScope(): [TabScope, (next: TabScope) => void] {
+  const [scope, setScope] = useState<TabScope>(() => {
+    try {
+      return localStorage.getItem(SCOPE_KEY) === "agent" ? "agent" : "all";
+    } catch {
+      return "all";
+    }
+  });
+  const set = (next: TabScope) => {
+    setScope(next);
+    try {
+      localStorage.setItem(SCOPE_KEY, next);
+    } catch {
+      /* kept for this window only */
+    }
+  };
+  return [scope, set];
+}
+
+function BrowserPanel({
+  resizing,
+  botNames,
+  onServer,
+  agent,
+  flat,
+}: {
+  resizing: boolean;
+  botNames?: Record<string, string>;
+  onServer: boolean;
+  agent?: { id: string; name: string };
+  flat: boolean;
+}) {
   const state = useBrowserState();
   const { missing } = useBrowserWhere();
-  const { state: store } = useStore();
+  // in a window of its own there is no store: no faces, no settings
+  const store = useOptionalStore()?.state;
   const [root, setRoot] = useState<HTMLDivElement | null>(null);
   const page = useRef<HTMLDivElement>(null);
   const over = useSomethingOver(root, !onServer);
@@ -196,17 +284,46 @@ function BrowserPanel({ resizing, botNames, onServer }: { resizing: boolean; bot
   const active = state?.tabs.find((t) => t.id === state.activeTabId) ?? null;
   const line = controlLine(state?.control);
   const absent = onServer && missing !== null;
+  // the extensions' own pages, the person's to open (ExtensionsMenu); a
+  // server's browser shows the one open over the page (ExtensionView)
+  const [extensions] = useState(() => (onServer ? serverExtensions() : appExtensions()));
+  const [extensionView, setExtensionView] = useState<ExtensionViewState | null>(null);
+  useEffect(() => {
+    if (!onServer || absent) return;
+    void api("/api/browser/extensions")
+      .then((said) => setExtensionView((said as { view?: ExtensionViewState | null }).view ?? null))
+      .catch(() => {});
+  }, [onServer, absent]);
+
+  // no page, or a new tab with nothing in it yet: what can be previewed
+  const blank = !active || !active.url || active.url === "about:blank";
+  // the pages shown here lately, for the empty tab to offer again
+  useEffect(() => {
+    if (!active?.url || active.loading) return;
+    try {
+      const next = noteRecent(parseRecent(localStorage.getItem(RECENT_KEY)), { url: active.url, title: active.title });
+      localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+    } catch {
+      /* kept for this window only, or not at all */
+    }
+  }, [active?.url, active?.loading]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Where the page goes, said to the app whenever it moves, and "nowhere"
   // while something is drawn over it, while the edge is dragged (the view
   // would lag the drag a frame behind) and once the panel is gone. A
   // server's browser draws its page here instead, and needs none of it.
+  // a chosen viewport: the app lays the page out at it and fits it in
+  const preset = useViewport();
   const report = useCallback(() => {
     if (onServer) return;
     const box = page.current?.getBoundingClientRect();
-    const hidden = !box || over || resizing || document.visibilityState === "hidden";
-    void window.bloks?.browserBounds?.(hidden ? null : { x: box.left, y: box.top, width: box.width, height: box.height });
-  }, [over, resizing, onServer]);
+    // a blank tab shows what can be previewed instead of an empty page
+    const hidden = !box || over || resizing || blank || document.visibilityState === "hidden";
+    const chosen = viewportOf(preset);
+    void window.bloks?.browserBounds?.(
+      hidden ? null : { x: box.left, y: box.top, width: box.width, height: box.height, ...(chosen.size ? { emulate: { ...chosen.size, mobile: Boolean(chosen.mobile) } } : {}) },
+    );
+  }, [over, resizing, onServer, blank, preset]);
   useLayoutEffect(() => {
     if (onServer) return;
     let frame = 0;
@@ -248,20 +365,36 @@ function BrowserPanel({ resizing, botNames, onServer }: { resizing: boolean; bot
     seenClose.current = closeKey(state.closed);
     if (was !== null && closesPanel(state.closed, was)) close();
   }, [state?.closed]); // eslint-disable-line react-hooks/exhaustive-deps
-  const tabs = state?.tabs ?? [];
+  const allTabs = state?.tabs ?? [];
+  const [scope, setScope] = useTabScope();
+  const tabs = tabsInScope(allTabs, scope, agent?.id, state?.activeTabId ?? null);
+  const hiddenTabs = allTabs.length - tabs.length;
   const nameOf = (botId: string, fallback: string) => botNames?.[botId] ?? fallback;
 
   return (
     <div ref={setRoot} role="region" aria-label={t("browserPanel.bloksBrowser")} className="flex h-full min-h-0 w-full min-w-0 flex-col bg-card">
-      <div className="flex h-[38px] shrink-0 items-center gap-1 px-1.5">
-        <Tabs tabs={tabs} activeId={state?.activeTabId ?? null} faces={store.bots} nameOf={nameOf} />
+      <div hidden={flat} className="flex h-[38px] shrink-0 items-center gap-1 px-1.5">
+        <Tabs tabs={tabs} activeId={state?.activeTabId ?? null} faces={store?.bots ?? []} nameOf={nameOf} />
         <HeaderButton label={t("browserPanel.newTab")} disabled={absent} onClick={() => void act("newTab")}>
           <Plus size={16} />
         </HeaderButton>
         <div className="min-w-2 flex-1 self-stretch" />
+        {agent && (
+          <HeaderButton
+            label={
+              scope === "agent"
+                ? t("browserPanel.scope.agentOn", { name: agent.name, count: hiddenTabs })
+                : t("browserPanel.scope.agentOff", { name: agent.name })
+            }
+            pressed={scope === "agent"}
+            onClick={() => setScope(scope === "agent" ? "all" : "agent")}
+          >
+            <Bot size={15} />
+          </HeaderButton>
+        )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1 border-t px-1.5 py-1.5">
+      <div className={cn("flex shrink-0 items-center gap-1 px-2 py-1.5", !flat && "border-t")}>
         <HeaderButton label={t("common.back")} disabled={!active?.canGoBack} onClick={() => void act("back")}>
           <ArrowLeft size={15} />
         </HeaderButton>
@@ -272,19 +405,21 @@ function BrowserPanel({ resizing, botNames, onServer }: { resizing: boolean; bot
           {active?.loading ? <X size={15} /> : <RotateCw size={15} />}
         </HeaderButton>
         <AddressBar key={active?.id ?? "none"} tab={active} disabled={absent} />
-        <HeaderButton
-          label={t("browserPanel.openThisPageInYour")}
-          disabled={!hostLabel(active?.url)}
-          onClick={() => (onServer ? openOutside(active?.url) : void act("openExternal"))}
-        >
-          <ExternalLink size={15} />
-        </HeaderButton>
-        <HeaderButton label={t("browserPanel.downloads")} pressed={shelf} onClick={() => setShelf((s) => !s)} className="relative">
-          <Download size={15} />
-          {state?.downloads.some((d) => d.state === "progressing") && (
-            <span aria-hidden className="absolute right-1 top-1 size-1.5 animate-pulse rounded-full bg-brand" />
-          )}
-        </HeaderButton>
+        {/* the extensions, the servers the agent started, and the rest in
+            one menu, so the row stays the page's own */}
+        {extensions && !absent && <ExtensionsMenu source={extensions} onOpened={(view) => onServer && setExtensionView(view)} />}
+        {agent && <ServersMenu agent={agent} tabs={state?.tabs} />}
+        <BrowserMore
+          url={active?.url}
+          onOpenOutside={() => (onServer ? openOutside(active?.url) : void act("openExternal"))}
+          shelf={shelf}
+          onShelf={() => setShelf((s) => !s)}
+          downloading={Boolean(state?.downloads.some((d) => d.state === "progressing"))}
+          agent={agent}
+          scope={scope}
+          onScope={setScope}
+          hidden={hiddenTabs}
+        />
       </div>
 
       {line && (
@@ -318,16 +453,8 @@ function BrowserPanel({ resizing, botNames, onServer }: { resizing: boolean; bot
       <div ref={page} className="relative min-h-0 flex-1 overflow-hidden border-t bg-background">
         {absent ? (
           <NoBrowserHere missing={missing!} />
-        ) : !active ? (
-          <div className="flex h-full flex-col items-center justify-center gap-1.5 px-6 text-center">
-            <div className="mb-1 flex size-9 items-center justify-center rounded-xl bg-muted text-muted-foreground">
-              <Globe size={18} />
-            </div>
-            <p className="text-ui font-medium text-foreground">{t("browserPanel.nothingOpenYet")}</p>
-            <p className="max-w-[40ch] text-pretty text-body text-muted-foreground">
-              {t("browserPanel.typeAnAddressAboveOr")}
-            </p>
-          </div>
+        ) : blank ? (
+          <EmptyTab agent={agent} tabs={state?.tabs} />
         ) : onServer ? (
           <Screen tab={active} control={state?.control} />
         ) : over ? (
@@ -338,9 +465,313 @@ function BrowserPanel({ resizing, botNames, onServer }: { resizing: boolean; bot
         {/* a server's browser is sized to this box even before a page is
             open, so the first one lays out at the panel's width */}
         {onServer && !absent && <SizeReporter />}
+        {onServer && extensionView && (
+          <ExtensionView key={`${extensionView.slug}:${extensionView.page}`} view={extensionView} onClose={() => setExtensionView(null)} />
+        )}
       </div>
 
       {shelf && <Shelf downloads={state?.downloads ?? []} onServer={onServer} onClose={() => setShelf(false)} />}
+    </div>
+  );
+}
+
+/** The chat's agent's own terminal tabs, asked again every few seconds
+ * while `on`, for the addresses they printed (src/lib/previews.ts). */
+function useAgentShells(agentId: string | undefined, on = true): TerminalInfo[] {
+  const [shells, setShells] = useState<TerminalInfo[]>([]);
+  useEffect(() => {
+    if (!agentId || !on) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ask = () => {
+      api(`/api/bots/${agentId}/terminals`)
+        .then((r: { terminals?: TerminalInfo[] }) => live && setShells(Array.isArray(r.terminals) ? r.terminals : []))
+        // a device that cannot reach this computer's shells has none to offer
+        .catch(() => {})
+        .finally(() => {
+          if (live) timer = setTimeout(ask, 4_000);
+        });
+    };
+    ask();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [agentId, on]);
+  return shells;
+}
+
+const MENU_TRIGGER =
+  "relative flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-[background-color,color,scale] duration-150 ease-out hover:bg-accent hover:text-foreground active:scale-[0.96] data-[state=open]:bg-accent data-[state=open]:text-foreground";
+
+const VIEWPORT_ICON: Record<ViewportPreset, ReactNode> = {
+  responsive: <ViewportResponsive size={15} />,
+  mobile: <ViewportPhone size={15} />,
+  tablet: <ViewportTablet size={15} />,
+  "4:3": <ViewportMonitor size={15} />,
+  "16:10": <ViewportLaptop size={15} />,
+};
+
+const viewportName = (id: ViewportPreset) => t(viewportOf(id).label);
+
+/** The viewports as choices in a menu, the one in use ticked, each with
+ * its size or its shape. */
+function ViewportItems() {
+  const now = useViewport();
+  return (
+    <>
+      {VIEWPORTS.map((v) => (
+        <DropdownMenuItem key={v.id} role="menuitemradio" aria-checked={now === v.id} onSelect={() => setViewport(v.id)} className="gap-3">
+          <span className="flex-1">{t(v.label)}</span>
+          {now === v.id && <Check size={15} className="shrink-0 text-brand-ink" />}
+          {v.size && <span className="shrink-0 text-caption tabular-nums text-muted-foreground">{v.note ?? sizeWords(v.size)}</span>}
+        </DropdownMenuItem>
+      ))}
+    </>
+  );
+}
+
+/** The viewport, from the minimized browser's header: its icon says which. */
+export function MiniViewport() {
+  const now = useViewport();
+  const label = t("browserViewport.button", { name: viewportName(now) });
+  return (
+    <DropdownMenu modal={false}>
+      <Tip label={label}>
+        <DropdownMenuTrigger aria-label={label} className={MINI_BUTTON}>
+          {VIEWPORT_ICON[now]}
+        </DropdownMenuTrigger>
+      </Tip>
+      <DropdownMenuContent align="end" className="min-w-[230px]">
+        <ViewportItems />
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+/** The minimized browser's shape: the chosen viewport's, or the page's
+ * usual one at the panel's own size. */
+export function useMiniAspect(): number {
+  const chosen = viewportOf(useViewport());
+  return chosen.size ? chosen.size.height / chosen.size.width : 0.62;
+}
+
+/** The page in front, saved as a picture: the app's own browser takes it
+ * at full size, a server's gives the picture it shows the panel. */
+async function saveScreenshot(url?: string) {
+  try {
+    let data: string | null = null;
+    let type = "image/png";
+    if (browserHome() === "server") {
+      const got = (await api("/api/browser/screen?after=0")) as { jpeg?: string };
+      if (got.jpeg) {
+        data = got.jpeg;
+        type = "image/jpeg";
+      }
+    } else {
+      const got = (await window.bloks?.browserDo?.("screenshot")) as { png?: string } | null | undefined;
+      data = got?.png ?? null;
+    }
+    if (!data) throw new Error(t("browserPanel.screenshotNone"));
+    const link = document.createElement("a");
+    link.href = `data:${type};base64,${data}`;
+    link.download = `${hostLabel(url) || "page"}-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.${type === "image/png" ? "png" : "jpg"}`;
+    link.click();
+    toast.success(t("browserPanel.screenshotSaved"));
+  } catch (e) {
+    toast.error((e as Error).message || t("browserPanel.screenshotNone"));
+  }
+}
+
+/** Every site's cookies and stored data forgotten, on a yes: signed out of
+ * everything this browser was signed in to. */
+async function clearBrowsing() {
+  const yes = await confirm({
+    title: t("browserPanel.clearTitle"),
+    body: t("browserPanel.clearBody"),
+    confirmLabel: t("browserPanel.clearData"),
+    destructive: true,
+  });
+  if (!yes) return;
+  const said = (await act("forgetSites")) as { error?: string } | null | undefined;
+  if (said && "error" in said && said.error) toast.error(said.error);
+  else toast.success(t("browserPanel.cleared"));
+}
+
+/** The servers the chat's agent started in its terminal tabs, by the
+ * addresses they printed, each opened here with a click. */
+function ServersMenu({ agent, tabs }: { agent: { id: string; name: string }; tabs?: readonly BrowserTab[] }) {
+  const [open, setOpen] = useState(false);
+  const shells = useAgentShells(agent.id, open);
+  const servers = previewsFrom(shells, []);
+  return (
+    <DropdownMenu modal={false} open={open} onOpenChange={setOpen}>
+      <Tip label={t("browserPanel.servers")}>
+        <DropdownMenuTrigger aria-label={t("browserPanel.servers")} className={MENU_TRIGGER}>
+          <Server size={15} />
+        </DropdownMenuTrigger>
+      </Tip>
+      <DropdownMenuContent align="end" className="w-[280px]">
+        <DropdownMenuLabel>{t("browserPanel.servers")}</DropdownMenuLabel>
+        {servers.length === 0 ? (
+          <p className="px-2 pb-2 pt-0.5 text-pretty text-small text-muted-foreground">{t("browserPanel.serversNone", { name: agent.name })}</p>
+        ) : (
+          servers.map((p) => (
+            <DropdownMenuItem key={p.url} onSelect={() => void showPage(p.url, tabs)} aria-label={t("browserPanel.previewOpen", { url: shownAddress(p.url) })}>
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate font-mono text-small text-foreground">{shownAddress(p.url)}</span>
+                {p.from.kind === "terminal" && <span className="truncate text-caption text-muted-foreground">{p.from.title}</span>}
+              </span>
+              <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-accent text-foreground">
+                <Play size={12} />
+              </span>
+            </DropdownMenuItem>
+          ))
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+/** The browser's other actions, in one menu at the end of its row: the
+ * page elsewhere, its address, the downloads, whose tabs show. */
+function BrowserMore({
+  url,
+  onOpenOutside,
+  shelf,
+  onShelf,
+  downloading,
+  agent,
+  scope,
+  onScope,
+  hidden,
+}: {
+  url?: string;
+  onOpenOutside: () => void;
+  shelf: boolean;
+  onShelf: () => void;
+  downloading: boolean;
+  agent?: { id: string; name: string };
+  scope: TabScope;
+  onScope: (next: TabScope) => void;
+  hidden: number;
+}) {
+  const dispatch = useOptionalStore()?.dispatch;
+  const page = hostLabel(url) ? url : undefined;
+  const viewport = useViewport();
+  return (
+    <DropdownMenu modal={false}>
+      <Tip label={t("browserPanel.more")}>
+      <DropdownMenuTrigger aria-label={t("browserPanel.more")} className={MENU_TRIGGER}>
+        <MoreHorizontal size={16} />
+        {downloading && <span aria-hidden className="absolute right-1 top-1 size-1.5 animate-pulse rounded-full bg-brand" />}
+      </DropdownMenuTrigger>
+      </Tip>
+      <DropdownMenuContent align="end" className="min-w-[240px]">
+        <DropdownMenuItem disabled={!page} onSelect={onOpenOutside}>
+          <ExternalLink />
+          {t("browserPanel.openInYourBrowser")}
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          disabled={!page}
+          onSelect={() =>
+            void navigator.clipboard
+              .writeText(page!)
+              .then(() => toast.success(t("browserPanel.linkCopied")))
+              .catch(() => toast.error(t("browserPanel.linkNotCopied")))
+          }
+        >
+          <Copy />
+          {t("browserPanel.copyLink")}
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!page} onSelect={() => void saveScreenshot(url)}>
+          <Camera />
+          {t("browserPanel.saveScreenshot")}
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger icon={VIEWPORT_ICON[viewport]} value={viewportName(viewport)}>
+            {t("browserViewport.title")}
+          </DropdownMenuSubTrigger>
+          <DropdownMenuSubContent className="min-w-[230px]">
+            <ViewportItems />
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+        <DropdownMenuCheckboxItem checked={shelf} onCheckedChange={onShelf}>
+          <span className="flex-1">{t("browserPanel.downloads")}</span>
+          {downloading && <span className="text-caption text-muted-foreground">{t("browserPanel.downloading")}</span>}
+        </DropdownMenuCheckboxItem>
+        {agent && (
+          <DropdownMenuCheckboxItem checked={scope === "agent"} onCheckedChange={(on) => onScope(on ? "agent" : "all")}>
+            <span className="flex-1">{t("browserPanel.onlyAgentTabs", { name: agent.name })}</span>
+            {scope === "agent" && hidden > 0 && <span className="text-caption tabular-nums text-muted-foreground">{t("browserPanel.hiddenCount", { count: hidden })}</span>}
+          </DropdownMenuCheckboxItem>
+        )}
+        <DropdownMenuSeparator />
+        {dispatch && (
+          <DropdownMenuItem onSelect={() => dispatch({ type: "toggleAppSettings", open: true, page: "browser" })}>
+            <Settings />
+            {t("browserPanel.browserSettings")}
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuItem onSelect={() => void clearBrowsing()} className="text-destructive focus:text-destructive">
+          <Trash2 />
+          {t("browserPanel.clearData")}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+/**
+ * A tab with nothing in it: what Bloks knows can be previewed, each with
+ * an Open button. The addresses on this computer the chat's agent's own
+ * terminal tabs printed (a dev server it started), then the pages shown
+ * here lately (src/lib/previews.ts). Asked again every few seconds while
+ * shown, since a server says it is ready a moment after it starts.
+ */
+function EmptyTab({ agent, tabs }: { agent?: { id: string; name: string }; tabs?: readonly BrowserTab[] }) {
+  const shells = useAgentShells(agent?.id);
+  const recent = (() => {
+    try {
+      return parseRecent(localStorage.getItem(RECENT_KEY));
+    } catch {
+      return [];
+    }
+  })();
+  const offered = previewsFrom(shells, recent);
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-4 overflow-y-auto px-6 py-8 text-center">
+      <div className="flex flex-col items-center gap-1.5">
+        <div className="mb-1 flex size-9 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+          <Globe size={18} />
+        </div>
+        <p className="text-ui font-medium text-foreground">{t("browserPanel.nothingOpenYet")}</p>
+        <p className="max-w-[40ch] text-pretty text-body text-muted-foreground">{t("browserPanel.previewHint")}</p>
+      </div>
+      {offered.length > 0 && (
+        <ul aria-label={t("browserPanel.previews")} className="w-full max-w-[420px] divide-y rounded-xl border bg-card text-left">
+          {offered.map((p) => (
+            <li key={p.url} className="flex items-center gap-2.5 px-3 py-2">
+              <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
+                {p.from.kind === "terminal" ? <SquareTerminal size={13} /> : <History size={13} />}
+              </span>
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate font-mono text-small text-foreground">{shownAddress(p.url)}</span>
+                <span className="truncate text-caption text-muted-foreground">
+                  {p.from.kind === "terminal"
+                    ? t("browserPanel.previewFromTab", { name: p.from.agent, tab: p.from.title })
+                    : (p.from.title ?? t("browserPanel.previewRecent"))}
+                </span>
+              </span>
+              <Button size="sm" variant="secondary" className="h-7 shrink-0 gap-1 px-2.5" onClick={() => void showPage(p.url, tabs)} aria-label={t("browserPanel.previewOpen", { url: shownAddress(p.url) })}>
+                <Play size={12} />
+                {t("browserPanel.open")}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -451,6 +882,8 @@ function DialogBar({ dialog, url, control }: { dialog: BrowserDialog; url: strin
  * not yet. */
 function SizeReporter() {
   const layer = useRef<HTMLDivElement>(null);
+  // a chosen viewport is the size the page lays out at, whatever the box
+  const preset = useViewport();
   useLayoutEffect(() => {
     const box = layer.current;
     if (!box) return;
@@ -461,10 +894,12 @@ function SizeReporter() {
       const width = Math.floor(rect.width);
       const height = Math.floor(rect.height);
       const scale = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
-      const key = `${width}x${height}@${scale}`;
+      const chosen = viewportOf(preset);
+      const key = `${width}x${height}@${scale}:${preset}`;
       if (width < 200 || height < 150 || key === last) return;
       last = key;
-      void api("/api/browser/viewport", { method: "POST", body: JSON.stringify({ width, height, scale }) }).catch(() => {
+      const body = chosen.size ? { ...chosen.size, scale, mobile: Boolean(chosen.mobile) } : { width, height, scale };
+      void api("/api/browser/viewport", { method: "POST", body: JSON.stringify(body) }).catch(() => {
         last = "";
       });
     };
@@ -479,7 +914,7 @@ function SizeReporter() {
       clearTimeout(timer);
       watch.disconnect();
     };
-  }, []);
+  }, [preset]);
   return <div ref={layer} aria-hidden className="pointer-events-none absolute inset-0" />;
 }
 
@@ -493,13 +928,48 @@ function SizeReporter() {
  * comes up only when asked for, not with every tap on a link.
  */
 function Screen({ tab, control }: { tab: BrowserTab; control: BrowserControl | undefined }) {
+  return (
+    <Surface
+      label={tabLabel(tab)}
+      screenPath="/api/browser/screen"
+      inputPath="/api/browser/input"
+      frameFor={tab.id}
+      drives={control?.by === "agent"}
+    />
+  );
+}
+
+/**
+ * A page of the server's browser as pictures, and the person's hands on
+ * it: the shown tab (Screen), or an extension's own page open for them
+ * (ExtensionView). `frameFor` is the picture's tab, when it names one;
+ * `onClosed` hears that the page is gone.
+ */
+function Surface({
+  label,
+  screenPath,
+  inputPath,
+  frameFor,
+  drives: agentDrives,
+  onClosed,
+}: {
+  label: string;
+  screenPath: string;
+  inputPath: string;
+  frameFor?: string;
+  drives: boolean;
+  onClosed?: () => void;
+}) {
   const [frame, setFrame] = useState<ScreenFrame | null>(null);
   const [typing, setTyping] = useState(false);
   const surface = useRef<HTMLDivElement>(null);
   const keys = useRef<HTMLTextAreaElement>(null);
   const drives = useRef(false);
-  drives.current = control?.by === "agent";
+  drives.current = agentDrives;
+  const closed = useRef(onClosed);
+  closed.current = onClosed;
   const touch = useRef<{ id: number; x: number; y: number; lastX: number; lastY: number; moved: boolean } | null>(null);
+  const fitNow = useRef({ left: 0, top: 0, scale: 1 });
   const coarse = typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches;
 
   useEffect(() => {
@@ -513,8 +983,12 @@ function Screen({ tab, control }: { tab: BrowserTab; control: BrowserControl | u
         return;
       }
       try {
-        const got = (await api(`/api/browser/screen?after=${after}`)) as Partial<ScreenFrame>;
+        const got = (await api(`${screenPath}?after=${after}`)) as Partial<ScreenFrame> & { closed?: boolean };
         if (stopped) return;
+        if (got.closed) {
+          closed.current?.();
+          return;
+        }
         if (typeof got.jpeg === "string" && typeof got.seq === "number") {
           after = got.seq;
           setFrame(got as ScreenFrame);
@@ -529,15 +1003,15 @@ function Screen({ tab, control }: { tab: BrowserTab; control: BrowserControl | u
       stopped = true;
       clearTimeout(timer);
     };
-  }, []);
+  }, [screenPath]);
 
   // one queue for everything the person does, sent a batch at a time
   const send = useRef<InputSender | null>(null);
   useEffect(() => {
-    const sender = screenInput((events) => api("/api/browser/input", { method: "POST", body: JSON.stringify({ events }) }));
+    const sender = screenInput((events) => api(inputPath, { method: "POST", body: JSON.stringify({ events }) }));
     send.current = sender;
     return () => sender.stop();
-  }, []);
+  }, [inputPath]);
 
   // the wheel, which React only hears passively
   useEffect(() => {
@@ -547,7 +1021,7 @@ function Screen({ tab, control }: { tab: BrowserTab; control: BrowserControl | u
       e.preventDefault();
       if (drives.current) return;
       const lines = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? el.clientHeight : 1;
-      send.current?.wheel({ ...pointOn(el, e), dx: e.deltaX * lines, dy: e.deltaY * lines, mods: modsOf(e) });
+      send.current?.wheel({ ...pointOn(el, e, fitNow.current), dx: e.deltaX * lines, dy: e.deltaY * lines, mods: modsOf(e) });
     };
     el.addEventListener("wheel", wheel, { passive: false });
     return () => el.removeEventListener("wheel", wheel);
@@ -557,19 +1031,34 @@ function Screen({ tab, control }: { tab: BrowserTab; control: BrowserControl | u
     for (const type of ["down", "up"] as const) send.current?.mouse({ type, ...at, button: "left", buttons: type === "down" ? 1 : 0, clicks: 1, mods });
   };
 
-  const shown = frame && frame.tab === tab.id ? frame : null;
+  const shown = frame && (frameFor === undefined || frame.tab === frameFor) ? frame : null;
+  // A page at the panel's size fills it; one at a chosen viewport larger
+  // than the panel is drawn smaller to fit, in the middle, and the
+  // pointer is read back to the page's own scale (pointOn).
+  const [box, setBox] = useState({ width: 0, height: 0 });
+  useLayoutEffect(() => {
+    const el = surface.current;
+    if (!el) return;
+    const measure = () => setBox({ width: el.clientWidth, height: el.clientHeight });
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, []);
+  const fit = shown && box.width ? fitIn(box, { width: shown.width, height: shown.height }) : { scale: 1, left: 0, top: 0 };
+  fitNow.current = fit;
   return (
     <div
       ref={surface}
       role="application"
       aria-roledescription={t("browserPanel.pageRole")}
-      aria-label={tabLabel(tab)}
+      aria-label={label}
       className={cn("absolute inset-0 touch-none select-none overflow-hidden", typing && "shadow-[inset_0_0_0_2px_var(--ring)]")}
       onPointerDown={(e) => {
         if (e.pointerType === "mouse" && e.button > 2) return;
         e.preventDefault();
         e.currentTarget.setPointerCapture(e.pointerId);
-        const at = pointOn(e.currentTarget, e);
+        const at = pointOn(e.currentTarget, e, fitNow.current);
         if (e.pointerType === "touch") {
           touch.current = { id: e.pointerId, ...at, lastX: at.x, lastY: at.y, moved: false };
           return;
@@ -578,7 +1067,7 @@ function Screen({ tab, control }: { tab: BrowserTab; control: BrowserControl | u
         send.current?.mouse({ type: "down", ...at, button: buttonOf(e.button), buttons: e.buttons, clicks: Math.min(3, Math.max(1, e.detail || 1)), mods: modsOf(e) });
       }}
       onPointerMove={(e) => {
-        const at = pointOn(e.currentTarget, e);
+        const at = pointOn(e.currentTarget, e, fitNow.current);
         const held = touch.current;
         if (e.pointerType === "touch") {
           if (!held || held.id !== e.pointerId) return;
@@ -601,7 +1090,7 @@ function Screen({ tab, control }: { tab: BrowserTab; control: BrowserControl | u
           if (held && held.id === e.pointerId && !held.moved) click({ x: held.x, y: held.y }, 0);
           return;
         }
-        send.current?.mouse({ type: "up", ...pointOn(e.currentTarget, e), button: buttonOf(e.button), buttons: e.buttons, clicks: Math.min(3, Math.max(1, e.detail || 1)), mods: modsOf(e) });
+        send.current?.mouse({ type: "up", ...pointOn(e.currentTarget, e, fitNow.current), button: buttonOf(e.button), buttons: e.buttons, clicks: Math.min(3, Math.max(1, e.detail || 1)), mods: modsOf(e) });
       }}
       onPointerCancel={() => {
         touch.current = null;
@@ -613,8 +1102,8 @@ function Screen({ tab, control }: { tab: BrowserTab; control: BrowserControl | u
           src={`data:image/jpeg;base64,${shown.jpeg}`}
           alt=""
           draggable={false}
-          className="pointer-events-none absolute left-0 top-0 max-w-none"
-          style={{ width: shown.width, height: shown.height }}
+          className="pointer-events-none absolute left-0 top-0 max-w-none origin-top-left"
+          style={{ width: shown.width, height: shown.height, transform: `translate(${fit.left}px, ${fit.top}px) scale(${fit.scale})` }}
         />
       ) : (
         <div className="flex h-full items-center justify-center text-muted-foreground">
@@ -676,10 +1165,56 @@ function Screen({ tab, control }: { tab: BrowserTab; control: BrowserControl | u
   );
 }
 
+/**
+ * An extension's popup or options page, open for the person in a server's
+ * browser: pictures of a page of its own over the panel, the popup under
+ * the extensions button, the options page over the whole page. Its
+ * routes are the person's (server/browser-extension-routes.ts); no agent
+ * sees it.
+ */
+function ExtensionView({ view, onClose }: { view: ExtensionViewState; onClose: () => void }) {
+  const popup = view.page === "popup";
+  const title = popup ? view.name : t("browserPanel.extensionOptions", { name: view.name });
+  const close = () => {
+    onClose();
+    void api("/api/browser/extensions/view/close", { method: "POST" }).catch(() => {});
+  };
+  return (
+    <section
+      aria-label={title}
+      className={cn(
+        "absolute z-10 flex flex-col overflow-hidden bg-card",
+        popup ? "right-2 top-2 max-h-[calc(100%-16px)] max-w-[calc(100%-16px)] rounded-xl border shadow-lg shadow-(color:--shadow-color)" : "inset-0",
+      )}
+      style={popup ? { width: view.width } : undefined}
+    >
+      <div className="flex h-8 shrink-0 items-center gap-2 border-b pl-2.5 pr-1 text-small">
+        <Puzzle size={13} className="shrink-0 text-muted-foreground" aria-hidden />
+        <span className="min-w-0 flex-1 truncate font-medium text-foreground">{title}</span>
+        <span className="shrink-0 text-muted-foreground">{t("browserPanel.extensionViewOnlyYou")}</span>
+        <HeaderButton label={t("browserPanel.closeExtensionPage", { name: view.name })} onClick={close} className="size-6">
+          <X size={13} />
+        </HeaderButton>
+      </div>
+      {/* a popup is its own height, shrinking to fit a short panel; an
+          options page fills what is left under the bar */}
+      <div className={cn("relative min-h-0", popup ? "flex-initial" : "flex-1")} style={popup ? { height: view.height } : undefined}>
+        <Surface label={title} screenPath="/api/browser/extensions/view/screen" inputPath="/api/browser/extensions/view/input" drives={false} onClosed={onClose} />
+      </div>
+    </section>
+  );
+}
+
 /** Where on the page, in its own pixels: the picture is drawn at them. */
-function pointOn(el: HTMLElement, e: { clientX: number; clientY: number }) {
+/** Where on the page a pointer is: inside the box, less where the page
+ * sits in it, back to the page's own scale when it is drawn smaller
+ * (a viewport larger than the box, src/lib/browserViewport.ts). */
+function pointOn(el: HTMLElement, e: { clientX: number; clientY: number }, fit = { left: 0, top: 0, scale: 1 }) {
   const box = el.getBoundingClientRect();
-  return { x: Math.max(0, Math.round(e.clientX - box.left)), y: Math.max(0, Math.round(e.clientY - box.top)) };
+  return {
+    x: Math.max(0, Math.round((e.clientX - box.left - fit.left) / fit.scale)),
+    y: Math.max(0, Math.round((e.clientY - box.top - fit.top) / fit.scale)),
+  };
 }
 
 const buttonOf = (button: number) => (button === 1 ? "middle" : button === 2 ? "right" : "left") as "left" | "middle" | "right";
@@ -714,7 +1249,7 @@ function Tabs({
 }: {
   tabs: BrowserTab[];
   activeId: string | null;
-  faces: ReturnType<typeof useStore>["state"]["bots"];
+  faces: NonNullable<ReturnType<typeof useOptionalStore>>["state"]["bots"];
   nameOf: (botId: string, fallback: string) => string;
 }) {
   const ids = tabs.map((t) => t.id);
@@ -755,6 +1290,8 @@ function Tabs({
                 <Loader2 size={13} className="shrink-0 animate-spin" aria-hidden />
               ) : face ? (
                 <AgentAvatar bot={face} size={15} className="shrink-0" />
+              ) : tab.favicon ? (
+                <img src={tab.favicon} alt="" draggable={false} className="size-[15px] shrink-0 rounded-[3px] object-contain" />
               ) : (
                 <Globe size={13} className="shrink-0" aria-hidden />
               )}
@@ -791,7 +1328,7 @@ function AddressBar({ tab, disabled }: { tab: BrowserTab | null; disabled?: bool
   }, [tab?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <form
-      className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-input bg-background px-2 transition-[border-color] duration-150 focus-within:border-ring/60 hover:border-foreground/25"
+      className="flex h-8 min-w-0 flex-1 items-center rounded-lg border border-transparent bg-accent px-3 transition-[border-color] duration-150 focus-within:border-ring/60"
       onSubmit={(e) => {
         e.preventDefault();
         const text = (typed ?? "").trim();
@@ -804,11 +1341,6 @@ function AddressBar({ tab, disabled }: { tab: BrowserTab | null; disabled?: bool
         });
       }}
     >
-      {isSecure(tab?.url) && typed === null ? (
-        <Lock size={12} className="shrink-0 text-muted-foreground" aria-label={t("browserPanel.secureConnection")} />
-      ) : (
-        <Globe size={12} className="shrink-0 text-muted-foreground" aria-hidden />
-      )}
       <input
         ref={field}
         value={shown}
@@ -827,7 +1359,10 @@ function AddressBar({ tab, disabled }: { tab: BrowserTab | null; disabled?: bool
         autoCorrect="off"
         placeholder={t("browserPanel.searchOrTypeAnAddress")}
         aria-label={t("common.address")}
-        className="min-w-0 flex-1 bg-transparent text-body text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
+        title={isSecure(tab?.url) ? t("browserPanel.secureConnection") : undefined}
+        // the address in the middle while it is read, from the left while
+        // it is typed
+        className="min-w-0 flex-1 bg-transparent text-center text-body text-foreground outline-none placeholder:text-muted-foreground focus:text-left disabled:cursor-not-allowed"
       />
     </form>
   );
@@ -986,6 +1521,62 @@ function Thumb({ jpeg, onServer }: { jpeg: string | null; onServer: boolean }): 
       src={`data:image/jpeg;base64,${jpeg}`}
       alt={onServer ? t("browserPanel.thePageInTheBrowser") : t("browserPanel.thePageOnTheMac")}
       className="h-12 w-20 shrink-0 rounded-lg border object-cover object-top"
+    />
+  );
+}
+
+/**
+ * The browser minimized out of the side panel (dock/MiniDock.tsx): its
+ * page is the app's own view, which cannot be drawn small, so this is a
+ * picture of the page in front, asked for every second while it is on
+ * screen, and the page's name until the first comes.
+ */
+export function MiniBrowser() {
+  const state = useBrowserState();
+  const chosen = viewportOf(useViewport());
+  // A server's browser is told of a viewport chosen here while the panel,
+  // whose box usually says, is not on screen. The panel's own size it
+  // cannot know from here, so that one waits for the panel.
+  useEffect(() => {
+    if (browserHome() !== "server" || !chosen.size) return;
+    const scale = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+    void api("/api/browser/viewport", { method: "POST", body: JSON.stringify({ ...chosen.size, scale, mobile: Boolean(chosen.mobile) }) }).catch(() => {});
+  }, [chosen.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const active = state?.tabs.find((tab) => tab.id === state.activeTabId) ?? null;
+  const [frame, setFrame] = useState<string | null>(null);
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const look = () => {
+      if (document.visibilityState === "visible") {
+        api("/api/browser/frame")
+          .then((said: { live?: boolean; jpeg?: string }) => !stopped && said?.live && said.jpeg && setFrame(said.jpeg))
+          .catch(() => {});
+      }
+      timer = setTimeout(look, 1000);
+    };
+    look();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, []);
+  if (!frame) {
+    return (
+      <div className="flex size-full flex-col items-center justify-center gap-2 bg-background px-4 text-center text-small text-muted-foreground">
+        <Globe size={18} />
+        <span className="max-w-full truncate">{active ? tabLabel(active) : t("browserPanel.newTab")}</span>
+      </div>
+    );
+  }
+  return (
+    <img
+      src={`data:image/jpeg;base64,${frame}`}
+      alt={active ? t("browserPanel.miniPage", { page: tabLabel(active) }) : t("browserPanel.thePageInTheBrowser")}
+      draggable={false}
+      // a chosen viewport whole, in the middle; the panel's own size from
+      // its top, filling the window
+      className={cn("size-full select-none bg-background", chosen.size ? "object-contain" : "object-cover object-top")}
     />
   );
 }

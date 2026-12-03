@@ -1,4 +1,5 @@
 import { useSettingsObservation } from "@/lib/useSettingsObservation";
+import { linksOpenInDock, useChatLinksIn } from "@/lib/chatLinks";
 import { useNamer, useWorkspaceRoster } from "@/lib/members";
 import { isGroup, otherHumans, receiptsAt, runs, senderOf, speakers, teamHumans } from "@/lib/participants";
 import { seedReads, useReadPosition, useReads } from "@/lib/readReceipts";
@@ -19,15 +20,24 @@ import { MessageComponent } from "./Gallery";
 import { GenUiHost } from "./genui/host";
 import { Composer } from "./Composer";
 import { useTerminalDock } from "./terminal/TerminalDock";
-import { BrowsingOnMac, DockedBrowser, showPage, useBrowserReveal, useBrowserState, useBrowserWhere } from "./browser/BrowserPanel";
-import { Activity, FileText, Globe, PanelRight } from "@/components/icons";
-import { SideDock, type DockPane } from "./dock/SideDock";
+import { showTerminalTab, useTerminalTabs } from "./Terminal";
+import { act as browserAct, BrowsingOnMac, DockedBrowser, MiniBrowser, MiniViewport, showPage, useMiniAspect, useBrowserReveal, useBrowserState, useBrowserWhere, useTabScope } from "./browser/BrowserPanel";
+import { Activity, Bot as BotIcon, Eraser, FileDiff, Folder, Globe, Hourglass, PanelRight, Phone, Plus, Settings } from "@/components/icons";
+import { focusedSide, SideDock, toggleExpand, type DockPane } from "./dock/SideDock";
+import { MiniDock } from "./dock/MiniDock";
+import { useDockExpanded } from "@/lib/dockActions";
 import { useExtensionsPane } from "./extensions/ExtensionDock";
-import { DocsPanel } from "./dock/DocsPanel";
+import { FilesPanel } from "./dock/FilesPanel";
+import { ChangesPanel, useLaneChanges } from "./dock/ChangesPanel";
+import { TasksPanel, useBackgroundTasks } from "./dock/TasksPanel";
+import { runningCount } from "@/lib/backgroundTasks";
 import { DockHostContext, type DockHost } from "./dock/context";
 import { ComputerPanel } from "./ComputerPanel";
-import { chatKey, dock, placeIn, useDockState, type DockPanel } from "@/lib/dock";
-import { dockChord } from "@/lib/dockKeys";
+import { chatKey, dock, DOCK_SIDES, minimizedIn, paneOf, placeIn, shownAnywhere, sideOf, useDockFocus, useDockState, type DockPanel } from "@/lib/dock";
+import { browserStatus, computerStatus, pageOpen, currentTurn, strongest, tabsInScope, turnComputerUse } from "@/lib/dockActivity";
+import { tabLabel } from "@/lib/appBrowser";
+import { dockChord, expandChord, panelChord } from "@/lib/dockKeys";
+import { changesRound, changeTotals, totalsLabel } from "@/lib/laneChanges";
 import { moveTerminal } from "@/lib/terminalLayout";
 import { stepTab, terminalChord } from "@/lib/terminalTabs";
 import { closeRefusal, conversationChord, keysOwner, keysWhere, type ConversationChord } from "@/lib/conversationKeys";
@@ -42,7 +52,8 @@ import { dayLine, timeSaidBelow } from "@/lib/when";
 import { MAX_TASKS, TaskStrip } from "./TaskStrip";
 import { GoalDialog } from "./Goal";
 import { AfterAgentLink, AgentExchangeDialog, AgentExchangeRow } from "./AgentExchange";
-import { CallButton } from "./Voice";
+import { CallOverlay } from "./Voice";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { ArtifactCard } from "./Artifacts";
 import { ConnectorCard } from "./ConnectorCard";
 import { SecretCard } from "./SecretCard";
@@ -54,7 +65,7 @@ import { askForFold, type TraceAsk } from "@/lib/traceView";
 import { MeetingPanel } from "./MeetingPanel";
 import { meetingNotesHere } from "@/lib/thisComputer";
 import { useEars } from "@/lib/hearingWords";
-import { AudioLines } from "@/components/icons";
+import { NotebookPen } from "@/components/icons";
 import { ForwardDialog, excerptOf, type ReplyDraft } from "./MessageActions";
 import { SelectionQuote } from "./chat/SelectionQuote";
 import { listenForReply } from "@/lib/replyHandoff";
@@ -72,6 +83,8 @@ import { branchBlocked } from "@/lib/branch";
 import { MessageGuard } from "./chat/MessageGuard";
 import { GroupMessage, PersonAvatar, SeenBy } from "./chat/Group";
 import { Markdownish } from "./Markdown";
+import { ShareRequestContext } from "@/lib/shareRequest";
+import { shareRequestText } from "@/lib/sharedFile";
 import { LiveBrowser, ScreenFrame, StreamingBubble, WorkingClock, WorkingLine } from "./chat/Live";
 import { EmptyState } from "./chat/EmptyState";
 import { NewLine } from "./chat/NewLine";
@@ -141,8 +154,8 @@ const isReply = (m: Message) =>
   m.role === "bot" && !m.quiet && !m.deleted && m.kind !== "activity" && m.kind !== "screen" && m.kind !== "notice";
 
 /** Typed here and sent, rather than said for you by a routine, a goal,
- * a watcher, another agent or someone on Telegram. */
-const sentByYou = (m: Message) => m.role === "user" && !m.via && !m.agent && !m.telegramPerson && !m.telegramDelegate && !m.telegramGroup;
+ * a watcher, another agent, the agent itself or someone on Telegram. */
+const sentByYou = (m: Message) => m.role === "user" && !m.via && !m.agent && !m.selfSent && !m.telegramPerson && !m.telegramDelegate && !m.telegramGroup;
 
 /** Somebody on Telegram who is not the owner, let in or given full access. */
 const telegramSpeaker = (m: Message) => {
@@ -180,6 +193,13 @@ function LandMark({ on }: { on: boolean }) {
   );
 }
 
+/** What is running in a panel, beside its name: "running" for one, the
+ * number before it for more, nothing for none. */
+function runningLabel(n: number): string | undefined {
+  if (n <= 0) return undefined;
+  return n === 1 ? t("dock.running") : t("dock.tasks.count", { count: n });
+}
+
 export function ChatView({ bot }: { bot: Bot }) {
   // people by the name a conversation calls them, told apart where two
   // share a first name (src/lib/names.ts)
@@ -188,7 +208,8 @@ export function ChatView({ bot }: { bot: Bot }) {
   // On a desktop the conversation's tabs sit up in the title bar, in the
   // row with the window's own buttons; on a phone they stay under the header
   const titleSlot = useTitlebarSlot();
-  const inTitleBar = (tabs: React.ReactNode) => (titleSlot ? createPortal(tabs, titleSlot) : tabs);
+  // where the dock's tabs go in the window's top row, over the dock
+  const [dockHead, setDockHead] = useState<HTMLDivElement | null>(null);
   const { state, dispatch } = useStore();
   const { ears, macApp } = useEars();
   // Only a frame that arrived during this turn is live. The one held from
@@ -249,7 +270,7 @@ export function ChatView({ bot }: { bot: Bot }) {
     return who?.length ? <SeenBy people={who.map((p) => ({ id: p, name: readerName(p) }))} /> : undefined;
   };
   const faceOf = (m: Message) =>
-    m.role === "bot" ? (
+    m.role === "bot" || m.selfSent ? (
       <AgentAvatar bot={bot} size={28} />
     ) : telegramSpeaker(m) ? (
       <PersonAvatar id={telegramSpeaker(m)!.personId} name={telegramSpeaker(m)!.name} />
@@ -260,7 +281,7 @@ export function ChatView({ bot }: { bot: Bot }) {
   const [forwarding, setForwarding] = useState<{ message: Message; author: string } | null>(null);
   // A rewind hands your message back to the composer, to send again or
   // change first. The nonce makes the same words land twice in a row.
-  const [prefill, setPrefill] = useState<{ text: string; nonce: number } | null>(null);
+  const [prefill, setPrefill] = useState<{ text: string; nonce: number; append?: boolean } | null>(null);
   // ↑ in the empty composer opens your last message for editing in its
   // bubble, the same edit as the bubble's own Edit button. The bubble
   // watches the nonce, so every press is heard.
@@ -324,6 +345,9 @@ export function ChatView({ bot }: { bot: Bot }) {
   // what ⌃` does, which depends on where the terminal sits (below)
   const toggleTerminalRef = useRef<() => void>(() => setTerminalOpen((open) => !open));
   const openTerminalRef = useRef<() => void>(() => setTerminalOpen(true));
+  // what ⇧⌘F, ⇧⌘D, ⇧⌘B and ⌘J do, set once the dock is read
+  const panelKeyRef = useRef<(panel: DockPanel) => void>(() => {});
+  const expandKeyRef = useRef<() => void>(() => {});
 
   const streaming = state.streaming[bot.threadId];
   const provisioning = state.provisioning[bot.id];
@@ -464,6 +488,18 @@ export function ChatView({ bot }: { bot: Bot }) {
         // ⌘⌥B shows and hides the side dock, as ⌘B does the sidebar
         e.preventDefault();
         toggleDockRef.current();
+      } else if (!e.defaultPrevented && expandChord(e, platformOf())) {
+        // ⇧⌘\ expands the pane the keyboard is in, or the first one open
+        e.preventDefault();
+        expandKeyRef.current();
+      } else if (!e.defaultPrevented && window.bloks) {
+        // ⇧⌘F, ⇧⌘D, ⇧⌘B and ⌘J bring a panel forward, in the desktop
+        // app only: a browser keeps those keys for itself
+        const panel = panelChord(e, platformOf());
+        if (panel) {
+          e.preventDefault();
+          panelKeyRef.current(panel);
+        }
       }
     };
     window.addEventListener("keydown", onKey);
@@ -730,6 +766,11 @@ export function ChatView({ bot }: { bot: Bot }) {
   // a little air, and never less than the menu button a narrow window puts
   // on the left.
   const headerSide = Math.max(actionsWidth + 24, 72);
+  // a call with a voiced agent, started from the menu after its name
+  const [calling, setCalling] = useState(false);
+  // the side panel expanded over the conversation takes its buttons' place
+  const dockExpanded = useDockExpanded(chatKey(bot.id, bot.activeTaskId ?? bot.threadId));
+  const [expandedSlot, setExpandedSlot] = useState<HTMLDivElement | null>(null);
   const focusBox = () =>
     requestAnimationFrame(() => {
       // the composer's field is the one drawn over its skill marks
@@ -742,6 +783,13 @@ export function ChatView({ bot }: { bot: Bot }) {
     setPrefill({ text: prompt, nonce: Date.now() });
     focusBox();
   };
+  // Request share on a file link nobody shared (GitHub 543): the ask, with
+  // the exact path, goes into this chat's composer after anything already
+  // typed, and waits there for you to read and send. Nothing is sent here.
+  const requestShare = (href: string) => {
+    setPrefill({ text: shareRequestText(href), nonce: Date.now(), append: true });
+    focusBox();
+  };
 
   // ── the side dock (dock/SideDock.tsx, src/lib/dock.ts) ──
   // One column on the right for the documents, the browser, a terminal
@@ -751,7 +799,8 @@ export function ChatView({ bot }: { bot: Bot }) {
   useLayoutEffect(() => dock.setCurrent(dockKey), [dockKey]);
   const dockState = useDockState();
   const dockPlace = placeIn(dockState, dockKey);
-  const dockShows = (panel: DockPanel) => dockPlace.open && dockPlace.panel === panel;
+  // on screen in whichever pane it sits in (src/lib/dock.ts, sideOf)
+  const dockShows = (panel: DockPanel) => shownAnywhere(dockPlace, panel);
 
   const terminal = useTerminalDock({
     open: terminalOpen,
@@ -771,7 +820,7 @@ export function ChatView({ bot }: { bot: Bot }) {
   terminalShown.current = terminalOpen && (!terminal.inDock || dockShows("terminal"));
   toggleTerminalRef.current = () => {
     if (!terminal.inDock) return setTerminalOpen((open) => !open);
-    if (dockShows("terminal")) return dock.hide(dockKey);
+    if (dockShows("terminal")) return dock.hide(dockKey, sideOf(dockPlace, "terminal"));
     setTerminalOpen(true);
     dock.show(dockKey, "terminal");
   };
@@ -786,11 +835,14 @@ export function ChatView({ bot }: { bot: Bot }) {
       dock.drop(dockKey, "terminal");
       return;
     }
-    if (terminalOpen && !dockShows("terminal") && dockPlace.panel !== "terminal") dock.show(dockKey, "terminal");
+    if (terminalOpen && !dockShows("terminal") && paneOf(dockPlace, sideOf(dockPlace, "terminal")).panel !== "terminal") dock.show(dockKey, "terminal");
   }, [terminal.inDock]); // eslint-disable-line react-hooks/exhaustive-deps
+  // shown in the side panel, or minimized out of it (dock/MiniDock.tsx):
+  // either way its shells are on screen and open
+  const terminalMini = minimizedIn(dockPlace).some((m) => m.panel === "terminal");
   useEffect(() => {
-    if (dockShows("terminal") && terminal.inDock && !terminalOpen) setTerminalOpen(true);
-  }, [dockKey, dockPlace.open, dockPlace.panel]); // eslint-disable-line react-hooks/exhaustive-deps
+    if ((dockShows("terminal") || terminalMini) && terminal.inDock && !terminalOpen) setTerminalOpen(true);
+  }, [dockKey, dockShows("terminal"), terminalMini]); // eslint-disable-line react-hooks/exhaustive-deps
   useSettingsObservation({
     "terminal.height": { status: "observed", value: terminal.layout.sizes.bottom },
     "terminal.open": { status: "observed", value: terminalOpen },
@@ -803,8 +855,13 @@ export function ChatView({ bot }: { bot: Bot }) {
   useBrowserReveal();
   const browserState = useBrowserState();
   const browserWhere = useBrowserWhere();
+  const [chatLinksIn] = useChatLinksIn();
   const someoneBrowsing = browserState?.control.by === "agent";
   const browserHere = browserWhere.home === "own" || browserWhere.home === "server";
+  // the minimized browser's shape (the chosen viewport) and its name (the
+  // page in front)
+  const browserMiniAspect = useMiniAspect();
+  const pageInFront = browserState?.tabs.find((tab) => tab.id === browserState.activeTabId);
   const botNames = useMemo(() => Object.fromEntries(state.bots.map((b) => [b.id, b.name])), [state.bots]);
 
   // the two-agent exchange opened from one of its rows, if any
@@ -826,15 +883,74 @@ export function ChatView({ bot }: { bot: Bot }) {
     dispatch({ type: "toggleComputer", open: false });
   }, [state.computerOpen]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // An agent starting to work its computer opens the computer in the dock,
+  // by the rule the browser opens by (mayReveal in src/lib/dock.ts): in a
+  // chat, with room beside it, never under the person's keys and never
+  // after they put it away. Once a turn, and only for a call made while
+  // this conversation is on screen: what it did before is not news. The
+  // terminal is not opened this way: its shells are the person's, and an
+  // agent's commands do not run in them, so opening it would point at
+  // something other than what the agent is doing.
+  const computerUse = useMemo(() => turnComputerUse(bot.messages), [bot.messages]);
+  const laneWorking = openLaneWorking(bot);
+  const seenUse = useRef<{ key: string; computer: string | null } | null>(null);
+  const revealedTurns = useRef(new Set<string>());
+  useEffect(() => {
+    const was = seenUse.current;
+    const latest = computerUse.latest;
+    seenUse.current = { key: dockKey, computer: latest };
+    if (!was || was.key !== dockKey || !laneWorking || !latest || latest === was.computer) return;
+    const once = `${dockKey}:${computerUse.turn}`;
+    if (revealedTurns.current.has(once)) return;
+    revealedTurns.current.add(once);
+    dock.reveal("computer");
+  }, [dockKey, computerUse, laneWorking]);
+
   // the running extensions' panels, as one more panel of the dock
   const extensionsPane = useExtensionsPane();
+  const terminalTabs = useTerminalTabs(bot.id);
+  // what the agent has running beside the chat, for Background tasks
+  const bgTasks = useBackgroundTasks(bot.id);
+  const tasksRunning = runningCount(bgTasks);
+  const [browserScope] = useTabScope();
+  // what this conversation's turns changed, for the Changes panel and the
+  // count beside it in the + menu
+  const laneId = bot.activeTaskId ?? bot.threadId;
+  const laneChanges = useLaneChanges(laneId, useMemo(() => changesRound(bot.messages), [bot.messages]), dockShows("changes"));
+  // a panel in a window of its own, in the desktop app (DockWindow.tsx)
+  // a popup in a browser tab, as the terminal's is (terminal/TerminalDock.tsx),
+  // but not from the web app reaching another computer
+  const panelWindow = (panel: "docs" | "changes" | "tasks" | "browser") =>
+    window.bloks?.dockWindow
+      ? () => void window.bloks!.dockWindow!({ panel, botId: bot.id, laneId })
+      : !window.bloks && !window.bloksWeb
+        ? () =>
+            void window.open(
+              `${location.pathname}?dock=${panel}&agent=${encodeURIComponent(bot.id)}&lane=${encodeURIComponent(laneId)}`,
+              `bloks-dock-${panel}-${bot.id}`,
+              "popup,width=760,height=640",
+            )
+        : undefined;
   const dockPanes: DockPane[] = [
     {
       id: "docs",
       label: t("dock.docs.label"),
-      icon: <FileText size={15} />,
+      icon: <Folder size={15} />,
+      count: dockPlace.docs.length ? String(dockPlace.docs.length) : undefined,
+      keys: keysFor("dockFiles", platformOf(), Boolean(window.bloks))[0],
       keepAlive: true,
-      render: (shown) => <DocsPanel placeKey={dockKey} place={dockPlace} shown={shown} />,
+      popOut: panelWindow("docs"),
+      render: (shown) => <FilesPanel placeKey={dockKey} place={dockPlace} shown={shown} botId={bot.id} />,
+    },
+    {
+      id: "changes",
+      label: t("dock.changes.label"),
+      icon: <FileDiff size={15} />,
+      count: totalsLabel(laneChanges ?? []),
+      delta: laneChanges?.length ? changeTotals(laneChanges) : undefined,
+      keys: keysFor("dockChanges", platformOf(), Boolean(window.bloks))[0],
+      popOut: panelWindow("changes"),
+      render: (shown) => <ChangesPanel placeKey={dockKey} threadId={laneId} files={laneChanges} shown={shown} />,
     },
     ...(browserHere
       ? [
@@ -843,8 +959,40 @@ export function ChatView({ bot }: { bot: Bot }) {
             label: t("dock.browser.label"),
             detail: browserWhere.home === "server" ? t("dock.browser.onServer") : t("dock.browser.here"),
             icon: <Globe size={15} />,
-            dot: someoneBrowsing,
-            render: (shown: boolean) => <DockedBrowser shown={shown} botNames={botNames} />,
+            keys: keysFor("dockBrowser", platformOf(), Boolean(window.bloks))[0],
+            // on while it has a page open here or an agent is at it
+            count: runningLabel(Math.max(someoneBrowsing ? 1 : 0, tabsInScope(browserState?.tabs ?? [], browserScope, bot.id, browserState?.activeTabId ?? null).filter((tab) => tab.url && tab.url !== "about:blank").length)),
+            status: browserStatus(browserState),
+            // each page a tab of its own in the dock's strip
+            items: tabsInScope(browserState?.tabs ?? [], browserScope, bot.id, browserState?.activeTabId ?? null).map((tab) => ({
+              id: tab.id,
+              label: tabLabel(tab) || t("browserPanel.newTab"),
+              // the page's own icon, read by the browser as data
+              icon: tab.favicon ? <img src={tab.favicon} alt="" draggable={false} className="size-[15px] rounded-[3px] object-contain" /> : undefined,
+              title: tab.url,
+              active: tab.id === browserState?.activeTabId,
+              onSelect: () => void browserAct("selectTab", tab.id),
+              onClose: () => void browserAct("closeTab", tab.id),
+            })),
+            onAdd: () => void browserAct("newTab"),
+            render: (shown: boolean) => <DockedBrowser shown={shown} botNames={botNames} agent={{ id: bot.id, name: bot.name }} flat />,
+            // minimized only with a page in it, as a picture of the page
+            minimizable: pageOpen(browserState),
+            mini: () => <MiniBrowser />,
+            miniActions: () => <MiniViewport />,
+            miniAspect: browserMiniAspect,
+            miniLabel: pageInFront ? tabLabel(pageInFront) || undefined : undefined,
+            // its own window, with its tabs: the panel lets it go, so the
+            // pages move to the window (electron/dock-window.mjs)
+            popOut: (() => {
+              const open = panelWindow("browser");
+              return open
+                ? () => {
+                    dock.closeTab(dockKey, "browser");
+                    open();
+                  }
+                : undefined;
+            })(),
           },
         ]
       : []),
@@ -852,14 +1000,70 @@ export function ChatView({ bot }: { bot: Bot }) {
       id: "terminal",
       label: t("dock.terminal.label"),
       icon: <SquareTerminal size={15} />,
+      keys: keysFor("dockTerminal", platformOf(), Boolean(window.bloks))[0],
+      count: runningLabel(terminalTabs?.tabs.length ?? 0),
       keepAlive: true,
+      // each shell a tab of its own in the dock's strip, an agent's own
+      // wearing its badge
+      items: terminal.inDock
+        ? (terminalTabs?.tabs ?? []).map((tab) => ({
+            id: tab.id,
+            label: tab.title,
+            icon: tab.agent ? <BotIcon size={14} className="text-brand-ink" /> : <SquareTerminal size={14} />,
+            title: tab.agent ? t("terminal.agentTab", { name: tab.agent.name, command: tab.agent.command }) : tab.cwd,
+            active: tab.id === terminalTabs?.current,
+            onSelect: () => showTerminalTab(bot.id, tab.id),
+            onClose: () => terminalTabs?.close(tab.id),
+          }))
+        : undefined,
+      onAdd: () => {
+        if (terminalTabs?.tabs.length) terminalTabs.add();
+      },
+      popOut: window.bloks ? terminal.popOut : undefined,
       render: () =>
         terminal.dockSlot ?? <div className="flex h-full items-center justify-center text-small text-muted-foreground">{t("common.loading")}</div>,
     },
     {
+      id: "tasks",
+      label: t("dock.tasks.label"),
+      icon: <Hourglass size={15} />,
+      count: runningLabel(tasksRunning),
+      popOut: panelWindow("tasks"),
+      render: () => (
+        <TasksPanel
+          tasks={bgTasks}
+          agentName={bot.name}
+          onShowTab={(id) => {
+            showTerminalTab(bot.id, id);
+            if (!terminal.inDock) terminal.setLayout((l) => moveTerminal(l, "right"));
+            setTerminalOpen(true);
+            dock.show(dockKey, "terminal");
+          }}
+          onStopTab={(id) => void api(`/api/bots/${bot.id}/terminals/${id}`, { method: "DELETE" }).catch(() => {})}
+          onOpenUrl={browserHere ? (url) => void showPage(url, browserState?.tabs) : null}
+          onOpenJob={(taskId) => dispatch({ type: "selectTask", botId: bot.id, taskId })}
+        />
+      ),
+    },
+    // meeting notes need something to hear them (src/lib/hearing.ts), and a
+    // hosted workspace refuses them; kept drawn while another tab is in
+    // front, or closed, so a meeting being heard goes on being heard
+    ...(meetingNotesHere(ears.kind, state.config?.hosted?.on, macApp)
+      ? [
+          {
+            id: "meeting" as const,
+            label: t("chatView.meetingNotes"),
+            icon: <NotebookPen size={15} />,
+            keepAlive: true,
+            render: () => <MeetingPanel bot={bot} docked />,
+          },
+        ]
+      : []),
+    {
       id: "computer",
       label: t("dock.computer.label"),
       icon: <Monitor size={15} />,
+      status: strongest(computerStatus(bot.messages, laneWorking), provisioning ? "working" : null),
       keepAlive: true,
       render: (shown) => <ComputerPanel bot={bot} docked shown={shown} />,
     },
@@ -883,15 +1087,46 @@ export function ChatView({ bot }: { bot: Bot }) {
   const offered = dockPanes.map((p) => p.id);
   const toggleDockRef = useRef<() => void>(() => {});
   toggleDockRef.current = () => dock.toggle(dockKey, offered);
+  // the turn this conversation is on, and what its dock offers, for an
+  // agent's `bloks dock show` (dock.ask in src/lib/dock.ts)
+  const turnNow = useMemo(() => currentTurn(bot.messages).turn, [bot.messages]);
+  useLayoutEffect(() => dock.noteTurn(dockKey, turnNow, offered), [dockKey, turnNow, offered.join(" ")]); // eslint-disable-line react-hooks/exhaustive-deps
+  expandKeyRef.current = () => {
+    const side = focusedSide() ?? DOCK_SIDES.find((s) => paneOf(dockPlace, s).open);
+    if (side) toggleExpand(side);
+  };
+  panelKeyRef.current = (panel) => {
+    if (panel === "terminal") return toggleTerminalRef.current();
+    if (!offered.includes(panel)) return;
+    if (dockShows(panel)) return dock.hide(dockKey, sideOf(dockPlace, panel));
+    dock.show(dockKey, panel);
+  };
   // A terminal picked on the ribbon comes into the dock from wherever it sat.
   const pickPanel = (panel: DockPanel) => {
     if (panel !== "terminal") return;
     if (!terminal.inDock) terminal.setLayout((l) => moveTerminal(l, "right"));
     setTerminalOpen(true);
   };
+  // What an agent's `bloks dock show` named inside a panel: a page in the
+  // browser, or one of its own terminal tabs, which brings the terminal
+  // into the dock from wherever it sat. A file and a change are their
+  // panels' to open (FilesPanel, ChangesPanel).
+  const dockFocus = useDockFocus(dockKey);
+  useEffect(() => {
+    if (!dockFocus) return;
+    const target = dockFocus.target;
+    if (target?.kind === "page") void showPage(target.url, browserState?.tabs);
+    if (target?.kind === "terminal") showTerminalTab(bot.id, target.id);
+    if (dockFocus.panel === "terminal") {
+      if (!terminal.inDock) terminal.setLayout((l) => moveTerminal(l, "right"));
+      setTerminalOpen(true);
+    }
+  }, [dockFocus?.n]); // eslint-disable-line react-hooks/exhaustive-deps
   const dockHost: DockHost = {
     openDoc: (doc) => dock.openDoc(dockKey, doc),
-    openLink: browserHere ? (url) => void showPage(url, browserState?.tabs) : null,
+    // in the dock only where its browser can open the page and the person
+    // has not chosen their own browser for links (GitHub 539)
+    openLink: linksOpenInDock(browserWhere, chatLinksIn) ? (url) => void showPage(url, browserState?.tabs) : null,
   };
   const lanesInSidebar = useLanesInSidebar();
   // One conversation is the usual agent (GitHub 237): with nothing to
@@ -1074,11 +1309,12 @@ export function ChatView({ bot }: { bot: Bot }) {
               // a folded check-in below says no time of its own
               hideTime={list[offset + 1]?.quiet ? false : timeSaidBelow(m, list[offset + 1])}
               fresh={fresh}
-              author={telegramSpeaker(m)?.name ?? (m.role === "user" ? (m.author ? personName(m.author) : t("chatView.you")) : bot.name)}
+              author={telegramSpeaker(m)?.name ?? (m.role === "user" && !m.selfSent ? (m.author ? personName(m.author) : t("chatView.you")) : bot.name)}
               onReply={setReplyTo}
               onForward={(message, author) => setForwarding({ message, author })}
               onReact={(messageId, emoji) => reactTo(bot.threadId, messageId, emoji)}
-              onEdit={(messageId, next) => editMessage(bot.threadId, messageId, next)}
+              // the agent's own words are its record: not yours to edit or redo
+              onEdit={m.selfSent ? undefined : (messageId, next) => editMessage(bot.threadId, messageId, next)}
               onDelete={(messageId) => deleteMessage(bot.threadId, messageId)}
               onRewind={(messageId) => rewindTo(bot.threadId, messageId)}
               onBranch={m.role === "bot" ? (messageId) => dispatch({ type: "branchTask", botId: bot.id, taskId: bot.threadId, messageId }) : undefined}
@@ -1086,7 +1322,7 @@ export function ChatView({ bot }: { bot: Bot }) {
               // somebody else's words only: what you wrote you have read
               onUnreadFrom={sentByYou(m) ? undefined : markUnreadFrom}
               previewRedo={(messageId) => previewRedo(bot.threadId, messageId)}
-              onRedo={(messageId, next) => redoFrom(bot.threadId, messageId, next)}
+              onRedo={m.selfSent ? undefined : (messageId, next) => redoFrom(bot.threadId, messageId, next)}
               redoTick={`${bot.messages.length}:${working}`}
               agentName={bot.name}
               highlight={finding ? query : ""}
@@ -1096,7 +1332,7 @@ export function ChatView({ bot }: { bot: Bot }) {
               group={
                 group
                   ? {
-                      mine: m.role === "user" && !m.author && !telegramSpeaker(m),
+                      mine: m.role === "user" && !m.author && !m.selfSent && !telegramSpeaker(m),
                       ...(groupRuns.get(m.id) ?? { first: true, last: true }),
                       face: faceOf(m),
                       receipts: receiptsFor(m.id),
@@ -1111,21 +1347,21 @@ export function ChatView({ bot }: { bot: Bot }) {
       }
   };
 
-  return (
-    <DockHostContext.Provider value={dockHost}>
-    <main ref={mainRef} className="@container/chat relative flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-      {/* Header. Who you are talking to sits in the middle at every width,
-          with the same room kept on both sides, so a narrow window does not
-          push the name against the menu button and leave the right empty.
-          A long name truncates before it reaches either side. */}
-      <div className="titlebar-drag relative flex h-[52px] shrink-0 items-center justify-between gap-2 px-3 max-md:pl-16 md:px-4">
+  // who you are talking to, up in the window's top row (`up`) or in the
+  // middle of the conversation's own header, with a small menu after the
+  // name for what is done to the conversation rather than in it, so the
+  // header keeps only what is reached for while reading
+  const identityButton = (up: boolean) => (
+    <div
+      className={cn("flex min-w-0 items-center gap-0.5", !up && "absolute left-1/2 -translate-x-1/2")}
+      style={up ? undefined : { maxWidth: `calc(100% - ${headerSide * 2}px)` }}
+    >
         <button
           onClick={() => dispatch({ type: "toggleSettings" })}
-          className="absolute left-1/2 flex min-w-0 -translate-x-1/2 items-center gap-2.5 rounded-lg px-1.5 py-1 transition-colors duration-150 hover:bg-accent"
-          style={{ maxWidth: `calc(100% - ${headerSide * 2}px)` }}
+          className="flex min-w-0 items-center gap-2.5 rounded-lg px-1.5 py-1 transition-colors duration-150 hover:bg-accent"
           title={t("chatView.agentSettings")}
         >
-          <AgentAvatar bot={bot} size={28} />
+          <AgentAvatar bot={bot} size={up ? 24 : 28} />
           <span className="flex min-w-0 items-baseline gap-2 text-left">
             <span className="truncate text-ui font-semibold text-foreground">{bot.name}</span>
             {/* An agent that works elsewhere says where, in place of its
@@ -1145,33 +1381,54 @@ export function ChatView({ bot }: { bot: Bot }) {
             )}
           </span>
         </button>
-        <div ref={actionsRef} className="ml-auto flex shrink-0 items-center gap-1.5">
-          {/* the model is picked where you type, in the composer's footer */}
-          <CallButton bot={bot} />
-          {/* meeting notes need something to hear them (src/lib/hearing.ts),
-              and a hosted workspace refuses them */}
-          {meetingNotesHere(ears.kind, state.config?.hosted?.on, macApp) && (
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={() => dispatch({ type: "openMeeting", botId: bot.id })}
-              title={t("chatView.takeMeetingNotes")}
-              aria-label={t("chatView.meetingNotes")}
-            >
-              <AudioLines size={17} />
-            </Button>
-          )}
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => toggleTerminalRef.current()}
-            className={cn(terminalShown.current && "bg-accent text-foreground")}
-            title={`${t("chatView.terminalIn", { name: bot.name })}  ${keysFor("terminalToggle", platformOf())[0]}`}
-            aria-label={t("chatView.terminal")}
-            aria-pressed={terminalShown.current}
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger
+            aria-label={t("chatView.options", { name: bot.name })}
+            title={t("chatView.options", { name: bot.name })}
+            className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-[background-color,color,scale] duration-150 ease-out hover:bg-accent hover:text-foreground active:scale-[0.96] data-[state=open]:bg-accent data-[state=open]:text-foreground"
           >
-            <SquareTerminal size={17} />
-          </Button>
+            <ChevronDown size={15} />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="min-w-[220px]">
+            <DropdownMenuItem onSelect={() => dispatch({ type: "toggleSettings" })}>
+              <Settings size={15} />
+              {t("chatView.agentSettings")}
+            </DropdownMenuItem>
+            {bot.voice && (
+              <DropdownMenuItem onSelect={() => setCalling(true)}>
+                <Phone size={15} />
+                {t("voice.call", { name: bot.name })}
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={() => dispatch({ type: "newTask", botId: bot.id })}>
+              <Plus size={15} />
+              {t("chatView.newConversation")}
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onSelect={() => {
+                const taskId = bot.activeTaskId ?? bot.threadId;
+                void confirm({
+                  title: t("chatView.clearThis"),
+                  body: t("chatView.messagesDeleted"),
+                  confirmLabel: t("common.clear"),
+                  destructive: true,
+                }).then((yes) => yes && dispatch({ type: "clearTask", botId: bot.id, taskId }));
+              }}
+              className="text-destructive focus:text-destructive"
+            >
+              <Eraser size={15} />
+              {t("chatView.clearConversation")}
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+    </div>
+  );
+  // One button, as the desktop apps that keep panes beside a chat have
+  // it: the side panel, which holds everything else (the terminal, the
+  // browser, the changes, meeting notes) as tabs.
+  const headerActions = (
+        <div ref={actionsRef} className={cn("flex shrink-0 items-center gap-1.5", titleSlot ? "pr-2" : "ml-auto")}>
           <Button
             variant="ghost"
             size="icon"
@@ -1187,17 +1444,58 @@ export function ChatView({ bot }: { bot: Bot }) {
             )}
           </Button>
         </div>
-      </div>
+  );
 
-      {/* A hairline under the header, faint and fading out at both ends,
-          so the header and what follows read as one surface. */}
-      <div aria-hidden className="h-px shrink-0 bg-linear-to-r from-transparent via-border to-transparent" />
+  return (
+    <DockHostContext.Provider value={dockHost}>
+    <ShareRequestContext.Provider value={requestShare}>
+    <main ref={mainRef} className="@container/chat relative flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+      {/* Header. On a wide window it is the window's own top row
+          (TitleBar.tsx): who you are talking to on the left where the
+          conversation starts, its buttons on the right, and over the side
+          dock the dock's own tabs (dock/SideDock.tsx), one row as the
+          desktop apps that keep panes beside a chat have it. The
+          conversation's tabs then sit where this header was. On a narrow
+          window there is no top row, and the header stays here: the name
+          in the middle at every width, with the same room kept on both
+          sides, truncating before it reaches either. */}
+      {titleSlot
+        ? createPortal(
+            <div className="flex h-full min-w-0 flex-1 items-center">
+              <div className="flex min-w-0 flex-1 items-center pr-2">{identityButton(true)}</div>
+              {/* the side panel expanded over the conversation puts its own
+                  buttons here, in place of these (dock/SideDock.tsx) */}
+              {dockExpanded ? <div ref={setExpandedSlot} className="flex shrink-0 items-center pr-2" /> : headerActions}
+              <div ref={setDockHead} className="h-full w-0 shrink-0 overflow-hidden" />
+            </div>,
+            titleSlot,
+          )
+        : (
+          <>
+            <div className="titlebar-drag relative flex h-[52px] shrink-0 items-center justify-between gap-2 px-3 max-md:pl-16 md:px-4">
+              {identityButton(false)}
+              {headerActions}
+            </div>
+            {/* A hairline under the header, faint and fading out at both
+                ends, so the header and what follows read as one surface. */}
+            <div aria-hidden className="h-px shrink-0 bg-linear-to-r from-transparent via-border to-transparent" />
+          </>
+        )}
 
-      {/* Messages. The strip repeats what the sidebar lists when it lists
-          conversations, so it only shows when the sidebar does not, and
-          only once there is more than one to choose between. */}
-      {strip && inTitleBar(<TaskStrip
-        inTitleBar={!!titleSlot}
+      {/* The conversation and the terminal, which can sit on any side of
+          it (terminal/TerminalDock.tsx). */}
+      <div ref={terminal.body} className="relative flex min-h-0 min-w-0 flex-1">
+      {terminal.slot("left")}
+      <SideDock side="left" placeKey={dockKey} panes={dockPanes} onPick={pickPanel} />
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      {/* The conversation's tabs and the find bar belong to its own
+          column: the side dock beside it starts right under the window's
+          top row, its edge running up unbroken. */}
+      {/* The conversations as tabs. The strip repeats what the sidebar
+          lists when it lists conversations, so it only shows when the
+          sidebar does not, and only once there is more than one. */}
+      {strip && (<TaskStrip
+        inTitleBar={false}
         tasks={bot.tasks ?? []}
         activeId={bot.activeTaskId ?? bot.threadId}
         onSelect={(taskId) => taskId !== bot.activeTaskId && dispatch({ type: "selectTask", botId: bot.id, taskId })}
@@ -1278,12 +1576,8 @@ export function ChatView({ bot }: { bot: Bot }) {
           </div>
         </div>
       )}
-      {/* The conversation and the terminal, which can sit on any side of
-          it (terminal/TerminalDock.tsx). */}
-      <div ref={terminal.body} className="relative flex min-h-0 min-w-0 flex-1">
-      {terminal.slot("left")}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {terminal.slot("top")}
+      <SideDock side="top" placeKey={dockKey} panes={dockPanes} onPick={pickPanel} />
       {/* The transcript, and the way back to its end floating over it. */}
       <div className="relative flex min-h-0 flex-1 flex-col">
       <div
@@ -1384,6 +1678,9 @@ export function ChatView({ bot }: { bot: Bot }) {
         />
       )}
       <JumpToLatest show={away && !empty} fresh={freshBelow} onJump={toLatest} />
+      {/* panels minimized out of the side panel, in the conversation's
+          corners above where you type */}
+      <MiniDock placeKey={dockKey} panes={dockPanes} />
       </div>
 
       <BrowsingOnMac botId={bot.id} name={bot.name} />
@@ -1411,7 +1708,7 @@ export function ChatView({ bot }: { bot: Bot }) {
           const m = bot.messages.find((x) => x.id === id);
           if (!m || m.deleted || m.kind !== "text" || !m.text) return null;
           return {
-            author: telegramSpeaker(m)?.name ?? (m.role === "user" ? (m.author ? personName(m.author) : t("chatView.you")) : bot.name),
+            author: telegramSpeaker(m)?.name ?? (m.role === "user" && !m.selfSent ? (m.author ? personName(m.author) : t("chatView.you")) : bot.name),
             excerpt: excerptOf(m),
             // one of the agent's own answers, as Branch from here takes
             branchable: m.role === "bot" && !m.takeBack && (!m.agent || m.agent.dir === "reply"),
@@ -1421,8 +1718,10 @@ export function ChatView({ bot }: { bot: Bot }) {
         onBranch={(draft) => dispatch({ type: "branchTask", botId: bot.id, taskId: bot.threadId, messageId: draft.id, quote: { author: draft.author, excerpt: draft.excerpt, quote: draft.quote } })}
         branchBlocked={branchWhy}
       />
+      <SideDock side="bottom" placeKey={dockKey} panes={dockPanes} onPick={pickPanel} />
       </div>
-      <SideDock placeKey={dockKey} panes={dockPanes} onPick={pickPanel} />
+      <SideDock placeKey={dockKey} panes={dockPanes} onPick={pickPanel} headSlot={titleSlot ? dockHead : null} expandedSlot={titleSlot ? expandedSlot : null} />
+      {calling && <CallOverlay bot={bot} onClose={() => setCalling(false)} />}
       </div>
       {terminal.overlay}
       {terminal.panel}
@@ -1435,7 +1734,7 @@ export function ChatView({ bot }: { bot: Bot }) {
           onClose={() => setExchange(null)}
         />
       )}
-      {state.meetingFor === bot.id && <MeetingPanel bot={bot} />}
+
       {forwarding && (
         <ForwardDialog
           message={forwarding.message}
@@ -1444,6 +1743,7 @@ export function ChatView({ bot }: { bot: Bot }) {
         />
       )}
     </main>
+    </ShareRequestContext.Provider>
     </DockHostContext.Provider>
   );
 }

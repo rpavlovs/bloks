@@ -2,6 +2,7 @@
 // every line is attributed, because who said it is half the meaning.
 import { Notice } from "./chat/Bubble";
 import { useSettingsObservation } from "@/lib/useSettingsObservation";
+import { linksOpenInDock, useChatLinksIn } from "@/lib/chatLinks";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useInView, useReducedMotion } from "motion/react";
 import { AlertTriangle } from "@/components/icons";
@@ -29,7 +30,7 @@ import { IncidentNotice } from "@/components/chat/IncidentCard";
 import { CarryOn } from "@/components/CarryOn";
 import { AgentAvatar } from "./Avatar";
 import { RoutinesDialog } from "./RoutinesDialog";
-import { GroupCallButton } from "./Voice";
+import { GroupCallOverlay } from "./Voice";
 import { splitWaiting } from "@/lib/transcript";
 import { useHistoryPaging } from "@/lib/useHistoryPaging";
 import { ArtifactCard } from "./Artifacts";
@@ -57,7 +58,7 @@ import { Button } from "@/components/ui/button";
 import { BrowseFolderButton } from "@/components/ui/browse-folder";
 import { ForumLens } from "./ForumLens";
 import { MessageComponent } from "./Gallery";
-import { MoreHorizontal } from "@/components/icons";
+import { Phone } from "@/components/icons";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -91,13 +92,21 @@ import { RoomAgentsDialog } from "./room/RoomAgentsDialog";
 import { formatList, t } from "@/lib/i18n";
 import { FileText, Globe, PanelRight } from "@/components/icons";
 import { SideDock, type DockPane } from "./dock/SideDock";
+import { MiniDock } from "./dock/MiniDock";
 import { useExtensionsPane } from "./extensions/ExtensionDock";
-import { DocsPanel } from "./dock/DocsPanel";
+import { FilesPanel } from "./dock/FilesPanel";
+import { createPortal } from "react-dom";
+import { useTitlebarSlot } from "@/lib/titlebarSlot";
 import { DockHostContext, type DockHost } from "./dock/context";
-import { DockedBrowser, showPage, useBrowserState, useBrowserWhere } from "./browser/BrowserPanel";
+import { DockedBrowser, MiniBrowser, MiniViewport, showPage, useBrowserState, useBrowserWhere, useMiniAspect } from "./browser/BrowserPanel";
+import { tabLabel } from "@/lib/appBrowser";
 import { DOCK_SIDE_BY_SIDE, dock, placeIn, roomKey, useDockState } from "@/lib/dock";
+import { browserStatus, pageOpen, strongest, teammateActive, TEAMMATE_MS, type DockStatus } from "@/lib/dockActivity";
 import { inThread, orderTopics, topicCounts, topicPowers, topicState, type RoomTopic, type TopicState } from "@/lib/roomTopics";
 import { NewTopicDialog, TopicBar, TopicPanel } from "./room/RoomTopics";
+
+/** A topic's mark, as the dot on the dock's topic icon. */
+const topicDot: Record<TopicState, DockStatus | null> = { working: "working", waiting: "waiting", idle: null, closed: null };
 
 /** A reaction in a room is the cheapest thing anyone can say, and often
  * the right thing: agreeing with a plan should not wake six agents. */
@@ -738,10 +747,10 @@ export function RoomView({ blok }: { blok: Blok }) {
   // the last person seen typing, for a few seconds
   const typing = state.roomTyping[blok.id];
   const [, tick] = useState(0);
-  const typingNow = typing && Date.now() - typing.at < 6_000 ? typing.name : null;
+  const typingNow = typing && teammateActive(typing) ? typing.name : null;
   useEffect(() => {
     if (!typing) return;
-    const timer = setTimeout(() => tick((n) => n + 1), 6_100);
+    const timer = setTimeout(() => tick((n) => n + 1), TEAMMATE_MS + 100);
     return () => clearTimeout(timer);
   }, [typing]);
 
@@ -1076,10 +1085,15 @@ export function RoomView({ blok }: { blok: Blok }) {
   const dockPlace = placeIn(useDockState(), dockKey);
   const browserState = useBrowserState();
   const browserWhere = useBrowserWhere();
+  const [chatLinksIn] = useChatLinksIn();
   const browserHere = browserWhere.home === "own" || browserWhere.home === "server";
+  const browserMiniAspect = useMiniAspect();
+  const pageInFront = browserState?.tabs.find((tab) => tab.id === browserState.activeTabId);
   const dockHost: DockHost = {
     openDoc: (doc) => dock.openDoc(dockKey, doc),
-    openLink: browserHere ? (url) => void showPage(url, browserState?.tabs) : null,
+    // in the dock only where its browser can open the page and the person
+    // has not chosen their own browser for links (GitHub 539)
+    openLink: linksOpenInDock(browserWhere, chatLinksIn) ? (url) => void showPage(url, browserState?.tabs) : null,
   };
   const nameOfActor = (by: string) =>
     by === "owner" ? t("forumLens.you") : by.startsWith("agent:") ? (members.find((b) => `agent:${b.id}` === by)?.name ?? t("common.anAgent")) : personName(by);
@@ -1090,6 +1104,12 @@ export function RoomView({ blok }: { blok: Blok }) {
       id: "topic",
       label: t("roomTopics.panel.label"),
       icon: <MessagesSquare size={15} />,
+      // the topic on screen working or waiting, or another person typing
+      // in the room
+      status: strongest(
+        topic ? topicDot[topicStates.get(topic.id) ?? "idle"] : null,
+        typingNow ? "teammate" : null,
+      ),
       render: () => (
         <TopicPanel
           blok={blok}
@@ -1100,6 +1120,7 @@ export function RoomView({ blok }: { blok: Blok }) {
           count={topic ? (topicSizes.get(topic.id) ?? 0) : 0}
           canClose={powers.close}
           canEdit={powers.edit}
+          lead={lead}
           creatorName={nameOfActor}
           onEdit={() => topic && setTopicDialog({ topic })}
           onOpenDoc={dockHost.openDoc}
@@ -1112,7 +1133,7 @@ export function RoomView({ blok }: { blok: Blok }) {
       label: t("dock.docs.label"),
       icon: <FileText size={15} />,
       keepAlive: true,
-      render: (shown) => <DocsPanel placeKey={dockKey} place={dockPlace} shown={shown} />,
+      render: (shown) => <FilesPanel placeKey={dockKey} place={dockPlace} shown={shown} />,
     },
     ...(browserHere
       ? [
@@ -1121,7 +1142,13 @@ export function RoomView({ blok }: { blok: Blok }) {
             label: t("dock.browser.label"),
             detail: browserWhere.home === "server" ? t("dock.browser.onServer") : t("dock.browser.here"),
             icon: <Globe size={15} />,
+            status: browserStatus(browserState),
             render: (shown: boolean) => <DockedBrowser shown={shown} />,
+            minimizable: pageOpen(browserState),
+            mini: () => <MiniBrowser />,
+            miniActions: () => <MiniViewport />,
+            miniAspect: browserMiniAspect,
+            miniLabel: pageInFront ? tabLabel(pageInFront) || undefined : undefined,
           },
         ]
       : []),
@@ -1222,6 +1249,12 @@ export function RoomView({ blok }: { blok: Blok }) {
                 onReply={setReplyTo}
                 onForward={(message, author) => setForwarding({ message, author })}
               />
+              {m.moved && !m.deleted && (
+                <p className="ml-9 mt-0.5 flex items-center gap-1.5 text-small text-muted-foreground">
+                  <MessagesSquare size={12} className="shrink-0" aria-hidden />
+                  {t("roomTopics.movedBy", { name: nameOfActor(m.moved.by) })}
+                </p>
+              )}
               {m.route && !m.deleted && (
                 <RouteLine
                   route={m.route}
@@ -1244,22 +1277,63 @@ export function RoomView({ blok }: { blok: Blok }) {
       ];
     });
 
-  return (
-    <main className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-      <div className="titlebar-drag flex h-[52px] shrink-0 items-center justify-between gap-2 border-b px-3 max-md:pl-16 md:px-4">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+  const titleSlot = useTitlebarSlot();
+  const [dockHead, setDockHead] = useState<HTMLDivElement | null>(null);
+  const [folderOpen, setFolderOpen] = useState(false);
+  const [calling, setCalling] = useState(false);
+  const voiced = answering.filter((m) => m.voice).length;
+  const folderShown = blok.pinnedCwd ?? blok.cwd;
+  const roomMenu = (
+    <RoomMenu
+      blok={blok}
+      knocking={knocking}
+      shareLabel={blok.sharing ? t("roomView.sharedWith", { count: roomPeople.length }) : t("roomView.shareRoom")}
+      onShare={() => setSharingOpen(true)}
+      folderLabel={folderShown ? t("roomView.sharedFolderIs", { path: folderShown }) : t("roomView.sharedWorkingFolder")}
+      onFolder={() => setFolderOpen(true)}
+      callLabel={
+        voiced === 0
+          ? undefined
+          : voiced === answering.length
+            ? t("voice.call", { name: blok.name })
+            : t("voice.callSomeInText", { name: blok.name, count: answering.length - voiced })
+      }
+      onCall={() => setCalling(true)}
+      onRename={() => setRenaming(true)}
+      onAgents={() => setEditingAgents(true)}
+      onFreshStart={freshStart}
+      justSaved={justSaved}
+      onRoutines={() => setShowRoutines(true)}
+      onSave={saveToLibrary}
+      onExport={exportManifest}
+      answers={answers}
+      onAnswers={setAnswers}
+      members={answering}
+      lead={lead}
+      onLead={makeLead}
+      onClose={() => setClosing(true)}
+      onNewTopic={powers.open ? () => setTopicDialog({}) : undefined}
+    />
+  );
+  // the room's name and who answers in it, up in the top row (`up`) or in
+  // its own header
+  const roomIdentity = (up: boolean) => (
+        <div className="relative flex min-w-0 items-center gap-2.5">
+          <span className={cn("flex shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground", up ? "size-6" : "size-7")}>
             <Users size={15} />
           </span>
-          <span className="min-w-0">
+          <span className={cn("min-w-0", up && "flex items-baseline gap-2")}>
             {renaming ? (
               <RoomRename name={blok.name} onDone={rename} className="-ml-1.5 block w-[min(360px,55vw)] text-ui font-semibold" />
             ) : (
-              <span className="block truncate text-ui font-semibold text-foreground">{blok.name}</span>
+              <span className="flex min-w-0 items-center gap-0.5">
+                <span className={cn("block truncate text-ui font-semibold text-foreground", up && "shrink-0")}>{blok.name}</span>
+                {roomMenu}
+              </span>
             )}
             {/* the lead first, crowned, so a phone without the faces on
                 the right still says who has the final call */}
-            <span className="flex min-w-0 items-center gap-1 text-small text-muted-foreground">
+            <span className={cn("flex min-w-0 items-center gap-1 text-small text-muted-foreground", up && "hidden sm:flex")}>
               {lead && answering.length > 1 && <Crown size={11} className="shrink-0 text-brand-ink" aria-label={t("roomView.lead")} />}
               <span className="truncate">
                 {formatList(byLead(answering, lead).map((m) => m.name), { type: "unit" })}
@@ -1268,26 +1342,31 @@ export function RoomView({ blok }: { blok: Blok }) {
               </span>
             </span>
           </span>
+          {folderOpen && <RoomFolderPanel blok={blok} onClose={() => setFolderOpen(false)} />}
+          {calling && <GroupCallOverlay blok={blok} members={answering} onClose={() => setCalling(false)} />}
         </div>
+  );
+  // Two buttons, as in a chat (ChatView.tsx): how to read the room, and
+  // the side panel. Who is here shows as their faces; sharing, the folder,
+  // a call and changing or tidying the room are the menu after its name.
+  const roomActions = (
         <div className="flex shrink-0 items-center gap-1.5">
           <RoomPresence members={answering} lead={lead} working={working} answers={answers} />
           <Button
             variant="ghost"
             size="icon"
-            onClick={() => setSharingOpen(true)}
-            className={cn("relative", blok.sharing && "text-foreground")}
-            title={blok.sharing ? t("roomView.sharedWith", { count: roomPeople.length }) : t("roomView.shareRoom")}
-            aria-label={blok.sharing ? t("roomView.sharedWith", { count: roomPeople.length }) : t("roomView.shareRoom")}
+            onClick={() => setLensAnd(lens === "stream" ? "forum" : "stream")}
+            className={cn(lens === "forum" && "bg-accent text-foreground")}
+            title={
+              lens === "stream"
+                ? t("roomView.viewAsTopics")
+                : t("roomView.viewInOrder")
+            }
+            aria-label={lens === "stream" ? t("roomView.viewAsTopics") : t("roomView.viewInOrder")}
+            aria-pressed={lens === "forum"}
           >
-            <UserPlus size={16} />
-            {knocking > 0 && (
-              <span className="absolute -right-0.5 -top-0.5 flex min-w-4 items-center justify-center rounded-full bg-brand-ink px-1 text-micro font-semibold leading-4 text-brand-foreground">
-                {knocking}
-              </span>
-            )}
+            {lens === "stream" ? <MessagesSquare size={16} /> : <Rows3 size={16} />}
           </Button>
-          <RoomFolderButton blok={blok} />
-          <GroupCallButton blok={blok} members={answering} />
           <Button
             variant="ghost"
             size="icon"
@@ -1299,44 +1378,29 @@ export function RoomView({ blok }: { blok: Blok }) {
           >
             <PanelRight size={16} />
           </Button>
-          {/* What you reach for while reading stays in the header: people,
-              the folder, a call and how to read it. Changing the room (its
-              name, its agents, a fresh start) and tidying it (routines,
-              saving or exporting the team, lead-only, closing it) is a
-              menu, at every width, so the header never becomes a toolbar
-              of look-alike icons. */}
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => setLensAnd(lens === "stream" ? "forum" : "stream")}
-            className={cn(lens === "forum" && "bg-accent text-foreground")}
-            title={
-              lens === "stream"
-                ? t("roomView.viewAsTopics")
-                : t("roomView.viewInOrder")
-            }
-          >
-            {lens === "stream" ? <MessagesSquare size={16} /> : <Rows3 size={16} />}
-          </Button>
-          <RoomMenu
-            blok={blok}
-            onRename={() => setRenaming(true)}
-            onAgents={() => setEditingAgents(true)}
-            onFreshStart={freshStart}
-            justSaved={justSaved}
-            onRoutines={() => setShowRoutines(true)}
-            onSave={saveToLibrary}
-            onExport={exportManifest}
-            answers={answers}
-            onAnswers={setAnswers}
-            members={answering}
-            lead={lead}
-            onLead={makeLead}
-            onClose={() => setClosing(true)}
-            onNewTopic={powers.open ? () => setTopicDialog({}) : undefined}
-          />
         </div>
-      </div>
+  );
+
+  return (
+    <main className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+      {/* Who and what the room is, and its buttons: on a wide window up
+          in the window's top row, as a chat's are (ChatView.tsx), with the
+          side dock's tabs over the dock; on a narrow one here. */}
+      {titleSlot ? (
+        createPortal(
+          <div className="flex h-full min-w-0 flex-1 items-center">
+            <div className="flex min-w-0 flex-1 items-center pl-1.5 pr-2">{roomIdentity(true)}</div>
+            <div className="flex shrink-0 items-center pr-2">{roomActions}</div>
+            <div ref={setDockHead} className="h-full w-0 shrink-0 overflow-hidden" />
+          </div>,
+          titleSlot,
+        )
+      ) : (
+        <div className="titlebar-drag flex h-[52px] shrink-0 items-center justify-between gap-2 border-b px-3 max-md:pl-16 md:px-4">
+          {roomIdentity(false)}
+          {roomActions}
+        </div>
+      )}
 
       <SharePanel blok={blok} open={sharingOpen} onOpenChange={setSharingOpen} />
 
@@ -1500,6 +1564,7 @@ export function RoomView({ blok }: { blok: Blok }) {
         />
       )}
       <JumpToLatest show={away && lens === "stream" && !fresh} fresh={freshBelow} onJump={toLatest} />
+      <MiniDock placeKey={dockKey} panes={dockPanes} />
       </div>
 
       <RoomComposer
@@ -1551,7 +1616,7 @@ export function RoomView({ blok }: { blok: Blok }) {
         onQuote={setReplyTo}
       />
       </div>
-      <SideDock placeKey={dockKey} panes={dockPanes} />
+      <SideDock canMove={false} placeKey={dockKey} panes={dockPanes} headSlot={titleSlot ? dockHead : null} />
       </div>
       </DockHostContext.Provider>
       {topicDialog && (
@@ -1587,8 +1652,8 @@ export function RoomView({ blok }: { blok: Blok }) {
 
 /** The room's shared desk: one folder every member's room turns run in.
  * Settable until the first turn pins it; a chip afterwards. */
-function RoomFolderButton({ blok }: { blok: Blok }) {
-  const [open, setOpen] = useState(false);
+function RoomFolderPanel({ blok, onClose }: { blok: Blok; onClose: () => void }) {
+  const setOpen = (open: boolean) => !open && onClose();
   const [draft, setDraft] = useState(blok.cwd ?? "");
   const [error, setError] = useState<string | null>(null);
   const pinned = blok.pinnedCwd !== undefined;
@@ -1605,18 +1670,27 @@ function RoomFolderButton({ blok }: { blok: Blok }) {
       .catch((e: Error) => setError(e.message));
   };
 
+  // opened from the room's menu, under its name; Escape or a click
+  // outside puts it away
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const away = (e: PointerEvent) => !box.current?.contains(e.target as Node) && onClose();
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("pointerdown", away);
+    window.addEventListener("keydown", esc);
+    return () => {
+      window.removeEventListener("pointerdown", away);
+      window.removeEventListener("keydown", esc);
+    };
+  }, [onClose]);
   return (
-    <div className="relative">
-      <Button
-        variant="ghost"
-        size="icon"
-        onClick={() => setOpen(!open)}
-        title={shown ? t("roomView.sharedFolderIs", { path: shown }) : t("roomView.sharedWorkingFolder")}
+      <div
+        ref={box}
+        role="dialog"
+        aria-label={t("roomView.sharedWorkingFolder")}
+        title={shown ? t("roomView.sharedFolderIs", { path: shown }) : undefined}
+        className="absolute left-0 top-full z-30 mt-2 w-[320px] max-w-[92vw] animate-pop-in rounded-2xl border bg-popover p-3.5 shadow-xl shadow-(color:--shadow-color)"
       >
-        <FolderOpen size={16} className={shown ? "text-brand-ink" : undefined} />
-      </Button>
-      {open && (
-        <div className="absolute right-0 top-11 z-30 w-[320px] max-w-[92vw] animate-pop-in rounded-2xl border bg-popover p-3.5 shadow-xl shadow-(color:--shadow-color)">
           <div className="text-body font-semibold text-foreground">{t("roomView.sharedWorkingFolder")}</div>
           {pinned ? (
             <>
@@ -1653,14 +1727,14 @@ function RoomFolderButton({ blok }: { blok: Blok }) {
               </div>
             </>
           )}
-        </div>
-      )}
-    </div>
+      </div>
   );
 }
 
 /**
- * The room's management actions, at every width.
+ * The room's actions, from the small button after its name, at every
+ * width: sharing it, its folder and a call first, since those are what
+ * the header held before, then changing the room and tidying it.
  *
  * Changing the room itself comes first: its name, who is in it, and a
  * fresh start with the same team, since a room is one conversation and
@@ -1668,6 +1742,13 @@ function RoomFolderButton({ blok }: { blok: Blok }) {
  */
 function RoomMenu({
   blok,
+  knocking,
+  shareLabel,
+  onShare,
+  folderLabel,
+  onFolder,
+  callLabel,
+  onCall,
   onRename,
   onAgents,
   onFreshStart,
@@ -1684,6 +1765,15 @@ function RoomMenu({
   onNewTopic,
 }: {
   blok: Blok;
+  /** People asking to join, marked on the button and on Share. */
+  knocking: number;
+  shareLabel: string;
+  onShare: () => void;
+  folderLabel: string;
+  onFolder: () => void;
+  /** Said only once anyone in the room can speak. */
+  callLabel?: string;
+  onCall: () => void;
   /** Opens a new topic, for whoever may (server/room-topics.ts). */
   onNewTopic?: () => void;
   /** Turns the name in the header into a field. */
@@ -1710,13 +1800,18 @@ function RoomMenu({
   const renameNext = useRef(false);
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" title={t("roomView.more")} aria-label={t("roomView.moreRoomActions")}>
-          <MoreHorizontal size={16} />
-        </Button>
+      <DropdownMenuTrigger
+        title={t("roomView.more")}
+        aria-label={knocking > 0 ? `${t("roomView.moreRoomActions")}, ${shareLabel}` : t("roomView.moreRoomActions")}
+        className="relative flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-[background-color,color,scale] duration-150 ease-out hover:bg-accent hover:text-foreground active:scale-[0.96] data-[state=open]:bg-accent data-[state=open]:text-foreground"
+      >
+        <ChevronDown size={15} />
+        {knocking > 0 && (
+          <span aria-hidden className="absolute right-0.5 top-0.5 size-2 rounded-full bg-brand-ink ring-2 ring-background" />
+        )}
       </DropdownMenuTrigger>
       <DropdownMenuContent
-        align="end"
+        align="start"
         className="min-w-[210px]"
         onCloseAutoFocus={(e) => {
           if (!renameNext.current) return;
@@ -1725,6 +1820,24 @@ function RoomMenu({
           onRename();
         }}
       >
+        <DropdownMenuItem onClick={onShare}>
+          <UserPlus size={15} className={blok.sharing ? "text-foreground" : undefined} />
+          <span className="min-w-0 flex-1 truncate">{shareLabel}</span>
+          {knocking > 0 && (
+            <span className="flex min-w-4 items-center justify-center rounded-full bg-brand-ink px-1 text-micro font-semibold leading-4 text-brand-foreground">{knocking}</span>
+          )}
+        </DropdownMenuItem>
+        <DropdownMenuItem onClick={onFolder}>
+          <FolderOpen size={15} className={blok.cwd || blok.pinnedCwd ? "text-brand-ink" : undefined} />
+          <span className="min-w-0 flex-1 truncate">{folderLabel}</span>
+        </DropdownMenuItem>
+        {callLabel && (
+          <DropdownMenuItem onClick={onCall}>
+            <Phone size={15} />
+            <span className="min-w-0 flex-1 truncate">{callLabel}</span>
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuSeparator />
         <DropdownMenuItem onClick={() => (renameNext.current = true)}>
           <Pencil size={15} />
           {t("roomView.rename")}
