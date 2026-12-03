@@ -5,8 +5,29 @@ import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { chromium } from "playwright-core";
+import { chromium, type Page } from "playwright-core";
 import { controlledChain } from "../test/helpers/agent-chain.ts";
+
+const TITLE = "Set up OpenAI transcription with a key file?";
+
+function emit(label: string, png: Buffer) {
+  const encoded = png.toString("base64");
+  console.log(`QA260_IMAGE_BEGIN ${label} ${encoded.length}`);
+  for (let i = 0; i < encoded.length; i += 3000) console.log(`QA260_IMAGE ${encoded.slice(i, i + 3000)}`);
+  console.log(`QA260_IMAGE_END ${label}`);
+}
+
+/** What the page showed when a step failed: its text, its errors and a
+ * screenshot, so a failed run still says what the browser displayed. */
+async function report(page: Page, name: string, problems: string[], server: unknown) {
+  const text = await page.evaluate(() => document.body.innerText).catch((error) => `unreadable: ${String(error).slice(0, 200)}`);
+  console.log(`QA260_FAIL: ${name}; url ${page.url()}`);
+  console.log(`QA260_FAIL_TEXT: ${JSON.stringify(String(text).slice(0, 6000))}`);
+  console.log(`QA260_SERVER_MESSAGES: ${JSON.stringify(server).slice(0, 4000)}`);
+  for (const problem of problems.slice(0, 30)) console.log(`QA260_CONSOLE: ${JSON.stringify(problem)}`);
+  const shot = await page.screenshot({ fullPage: false }).catch(() => null);
+  if (shot) emit(`${name}-failure`, shot);
+}
 
 test("QA-260: sandboxed browser and the built owner card", { timeout: 240_000 }, async (t) => {
   const candidates = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
@@ -52,6 +73,16 @@ test("QA-260: sandboxed browser and the built owner card", { timeout: 240_000 },
   const offer = await f.agent(turn, "/api/agent/hearing/setup", { file });
   assert.equal(offer.status, 200);
   assert.equal((await offer.json()).waiting, true);
+  // what the server holds for that conversation, for a failure report
+  const held = async () => {
+    try {
+      const body = await f.h.json(`/api/bots/${bot.id}/messages?thread=${encodeURIComponent(bot.threadId)}`);
+      const list = Array.isArray(body) ? body : body?.messages ?? [];
+      return list.map((m: any) => ({ role: m.role, kind: m.kind, card: m.card ? Object.keys(m.card) : undefined, offer: m.card?.hearingOffer?.state }));
+    } catch (error) {
+      return `unreadable: ${String(error).slice(0, 200)}`;
+    }
+  };
 
   for (const [name, viewport, scheme] of [["desktop", { width: 1440, height: 900 }, "light"], ["phone", { width: 390, height: 844 }, "dark"]] as const) {
     const context = await browser.newContext({ viewport, colorScheme: scheme, serviceWorkers: "block" });
@@ -64,28 +95,34 @@ test("QA-260: sandboxed browser and the built owner card", { timeout: 240_000 },
     await context.routeWebSocket("**/*", (socket) => allowed(socket.url()) ? socket.connectToServer() : (blocked++, socket.close()));
     await context.addInitScript(() => localStorage.setItem("bloks-setup-done", "done"));
     const page = await context.newPage();
-    await page.goto(f.h.url, { waitUntil: "domcontentloaded" });
-    const agent = page.getByText("Fixture agent", { exact: true }).first();
-    await agent.waitFor({ state: "visible", timeout: 25_000 });
-    await agent.click();
-    const path = page.getByText(file, { exact: true }).last();
-    await path.waitFor({ state: "visible", timeout: 15_000 });
-    const card = path.locator("xpath=../..");
-    assert.ok(await card.getByText("https://api.openai.com", { exact: false }).count(), "destination is missing");
-    assert.ok(await card.getByRole("button", { name: "Approve" }).count(), "Approve is missing");
-    assert.ok(await card.getByRole("button", { name: "Decline" }).count(), "Decline is missing");
-    await page.evaluate(() => document.fonts.ready);
-    const loaded = await page.evaluate(() => [...document.fonts].filter((face) => face.status === "loaded").map((face) => face.family));
-    assert.ok(loaded.length, "no web font loaded in the built app");
-    await card.scrollIntoViewIfNeeded();
-    const shots = { viewport: await page.screenshot(), card: await card.screenshot() };
-    for (const [part, png] of Object.entries(shots)) {
-      const encoded = png.toString("base64");
-      console.log(`QA260_IMAGE_BEGIN ${name}-${part} ${encoded.length}`);
-      for (let i = 0; i < encoded.length; i += 3000) console.log(`QA260_IMAGE ${encoded.slice(i, i + 3000)}`);
-      console.log(`QA260_IMAGE_END ${name}-${part}`);
+    const problems: string[] = [];
+    page.on("console", (message) => { if (message.type() === "error" || message.type() === "warning") problems.push(`${message.type()}: ${message.text().slice(0, 300)}`); });
+    page.on("pageerror", (error) => problems.push(`pageerror: ${String(error).slice(0, 300)}`));
+    try {
+      await page.goto(f.h.url, { waitUntil: "domcontentloaded" });
+      const agent = page.getByText("Fixture agent", { exact: true }).first();
+      await agent.waitFor({ state: "visible", timeout: 25_000 });
+      await agent.click();
+      const heading = page.getByText(TITLE, { exact: true }).last();
+      await heading.waitFor({ state: "visible", timeout: 20_000 });
+      const path = page.getByText(file, { exact: true }).last();
+      await path.waitFor({ state: "visible", timeout: 5_000 });
+      const card = path.locator("xpath=../..");
+      assert.ok(await card.getByText("https://api.openai.com", { exact: false }).count(), "destination is missing");
+      assert.ok(await card.getByRole("button", { name: "Approve" }).count(), "Approve is missing");
+      assert.ok(await card.getByRole("button", { name: "Decline" }).count(), "Decline is missing");
+      await page.evaluate(() => document.fonts.ready);
+      const loaded = await page.evaluate(() => [...document.fonts].filter((face) => face.status === "loaded").map((face) => face.family));
+      assert.ok(loaded.length, "no web font loaded in the built app");
+      await card.scrollIntoViewIfNeeded();
+      emit(`${name}-viewport`, await page.screenshot());
+      emit(`${name}-card`, await card.screenshot());
+      console.log(`QA260_RENDERED: ${name}; loaded fonts ${loaded.join(", ")}; blocked requests ${blocked}`);
+    } catch (error) {
+      console.log(`QA260_BLOCKED_REQUESTS: ${blocked}`);
+      await report(page, name, problems, await held());
+      throw error;
     }
-    console.log(`QA260_RENDERED: ${name}; loaded fonts ${loaded.join(", ")}; blocked requests ${blocked}`);
     await context.close();
   }
 });
