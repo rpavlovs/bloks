@@ -881,7 +881,7 @@ test("a member's interrupted turn keeps its requester and exemption, and its Con
   mkdirSync(join(home, ".bloks"), { recursive: true });
   const licence = await teamPlan();
   const fake = await fakeProvider(t);
-  writeFileSync(join(home, ".bloks", "config.json"), JSON.stringify({ remote: { enabled: true }, ...licence.config }));
+  writeFileSync(join(home, ".bloks", "config.json"), JSON.stringify({ remote: { enabled: true }, profile: { name: "Casey" }, ...licence.config }));
   let h!: Harness;
   t.after(async () => {
     await h?.stop();
@@ -892,6 +892,7 @@ test("a member's interrupted turn keeps its requester and exemption, and its Con
   await start();
   const bot = await agentOn(h, fake.port, "Ivy");
   const made = await h.json("/api/workspace/invites", { method: "POST", body: JSON.stringify({ role: "member", name: "Sam" }) });
+  assert.ok(made.invite, JSON.stringify(made));
   const client = new JoinClient(() => "http://127.0.0.1:9");
   const found = await client.lookup(`${made.invite.link}~${new URL(h.url).host}`) as any;
   assert.ok(found.ok);
@@ -928,6 +929,7 @@ test("a member's interrupted turn keeps its requester and exemption, and its Con
   assert.ok(offered);
   assert.ok(!String(offered.text).includes("PRIVATE-STEP-FIXTURE"));
   assert.equal(offered.carryOn, undefined, "the existing member view does not expose the owner's Continue control");
+  assert.equal((await h.fetch(`/api/bots/${bot.id}/messages?thread=${original.laneId}`)).status, 404, "the owner's ordinary view unexpectedly exposes the private lane");
   assert.equal(inFlight(home).find((turn) => turn.botId === bot.id).requester, member.personId);
   const waiting = inFlight(home).find((turn) => turn.botId === bot.id).waiting;
   assert.ok(waiting);
@@ -935,10 +937,11 @@ test("a member's interrupted turn keeps its requester and exemption, and its Con
   await start();
   assert.equal(inFlight(home).find((turn) => turn.botId === bot.id).waiting.noticeId, waiting.noticeId);
   assert.equal((await asMember()).body.messages.filter((m: any) => m.id === offered.id).length, 1);
+  assert.equal((await h.fetch(`/api/bots/${bot.id}/messages?thread=${original.laneId}`)).status, 404);
   assert.equal(fake.sent(PICKUP), 1);
 });
 
-test("a room rate refusal ends a pressed pickup even after the brake clears on restart", async (t) => {
+for (const fault of ["none", "decision", "notice", "cleanup"] as const) test(`a room rate refusal settles safely across restart (${fault})`, { skip: process.platform === "win32" }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
   const fake = await fakeProvider(t);
   let h!: Harness;
@@ -961,7 +964,24 @@ test("a room rate refusal ends a pressed pickup even after the brake clears on r
   await h.crash();
   awayOvernight(home);
   fake.state.answerAtOnce = true;
-  h = await startHarness({ HOME: home });
+  const preload = join(home, "rate-fault.mjs");
+  const armed = join(home, "rate-fault-armed");
+  const hit = join(home, "rate-fault-hit");
+  writeFileSync(preload, `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+const real = fs.renameSync; let count = 0;
+fs.renameSync = (from, to) => {
+  if (fs.existsSync(${JSON.stringify(armed)})) {
+    const list = String(to).endsWith("turns-in-flight.json");
+    if (list) count++;
+    const failAt = ${fault === "decision" ? 2 : fault === "cleanup" ? 3 : 999};
+    if ((list && count >= failAt) || (${fault === "notice"} && count >= 2 && String(to).endsWith(${JSON.stringify(`messages-${blok.id}.json`)}))) {
+      fs.writeFileSync(${JSON.stringify(hit)}, "hit"); throw Object.assign(new Error("synthetic failure"), { code: "EIO" });
+    }
+  }
+  return real(from, to);
+};
+syncBuiltinESMExports();\n`);
+  h = await startHarness({ HOME: home, NODE_OPTIONS: `--import=${preload}` });
   const readRoom = async () => (await h.json(`/api/bloks/${blok.id}/messages?limit=500`)).messages as any[];
   const offered = await waitFor(async () => (await readRoom()).find((m) => m.carryOn && !m.carryOn.done));
   assert.ok(offered, h.logs());
@@ -973,13 +993,29 @@ test("a room rate refusal ends a pressed pickup even after the brake clears on r
     assert.ok(await idle(h, other));
   }
   const route = `/api/threads/${offered.carryOn.laneId}/carry-on`;
+  if (fault !== "none") writeFileSync(armed, "yes");
   assert.equal((await h.fetch(route, { method: "POST", body: JSON.stringify({ noticeId: offered.id }) })).status, 200);
-  assert.ok(await waitFor(async () => (await readRoom()).find((m) => /taking a breath\. Try again in a minute/.test(m.text ?? ""))), h.logs());
+  if (fault !== "none") assert.ok(await waitFor(() => existsSync(hit)), `the ${fault} fault was not reached`);
+  if (fault === "decision") {
+    assert.ok(await waitFor(() => h.logs().includes("a pickup that did not begin was left for the next start")), h.logs());
+    assert.ok(!(await readRoom()).some((m) => /taking a breath\. Try again in a minute/.test(m.text ?? "")), "a refusal was shown before its decision was saved");
+  } else if (fault === "notice") {
+    assert.ok(inFlight(home).some((turn) => turn.refused), "the refusal was not fenced before the failed notice");
+  } else {
+    assert.ok(await waitFor(async () => (await readRoom()).find((m) => /taking a breath\. Try again in a minute/.test(m.text ?? ""))), h.logs());
+  }
   assert.equal(fake.sent(PICKUP), 0);
   await h.crash();
+  rmSync(armed, { force: true });
   h = await startHarness({ HOME: home });
+  if (fault === "decision") {
+    assert.ok(await waitFor(() => fake.sent(PICKUP) === 1), "the unsurfaced pickup did not remain recoverable");
+    await idle(h, bot);
+  } else if (fault === "notice") {
+    assert.ok(await waitFor(async () => (await readRoom()).find((m) => /taking a breath\. Try again in a minute/.test(m.text ?? ""))), "the missing refusal was not restored");
+  }
   await quiet();
-  assert.equal(fake.sent(PICKUP), 0, "the refused pickup ran when the in-memory brake cleared");
+  assert.equal(fake.sent(PICKUP), fault === "decision" ? 1 : 0, "a settled refusal ran when the in-memory brake cleared");
   assert.equal((await h.fetch(route, { method: "POST", body: JSON.stringify({ noticeId: offered.id }) })).status, 409);
   assert.deepEqual(inFlight(home), []);
 });
