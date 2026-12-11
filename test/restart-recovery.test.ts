@@ -13,7 +13,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { spendMonth } from "../server/bloks.ts";
+import { JoinClient } from "../server/join-client.ts";
 import { startHarness, type Harness } from "./helpers/server.ts";
+import { teamPlan } from "./helpers/team-plan.ts";
 import { agentOn, fakeProvider, idle, inFlight, messagesOf, PICKUP, waitFor } from "./helpers/turns.ts";
 
 test("a turn cut off by a crash is picked up once, in its own lane, with what was queued behind it", async (t) => {
@@ -836,6 +838,104 @@ syncBuiltinESMExports();\n`);
   assert.equal(fake.sent(PICKUP), 0);
   assert.equal((await readRoom()).filter((m) => m.id === refusal.id).length, 1);
   assert.deepEqual(inFlight(home), []);
+});
+
+test("an interrupted turn can finish on its original engine after its spending limit, while fresh work is refused", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  const fake = await fakeProvider(t);
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  h = await startHarness({ HOME: home });
+  const bot = await agentOn(h, fake.port, "Ivy");
+  const other = await agentOn(h, fake.port, "Ari");
+  assert.equal((await h.fetch("/api/spend-limits/grok", { method: "PUT", body: JSON.stringify({ usd: 1 }) })).status, 200);
+  await h.fetch(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "ORIGINAL-WORK" }) });
+  assert.ok(await waitFor(() => fake.sent("ORIGINAL-WORK") === 1));
+  await h.crash();
+  const date = new Date();
+  const day = `${spendMonth(date)}-${String(date.getDate()).padStart(2, "0")}`;
+  // A retained, priced fixture bucket crosses the limit while the work
+  // is interrupted. There is no alternate provider configured.
+  writeFileSync(join(home, ".bloks", "usage.json"), JSON.stringify([{ date: day, botId: bot.id, provider: "grok", turns: 1, input: 100, output: 20, cost: 1.5, costKnown: true }]));
+  fake.state.answerAtOnce = true;
+  h = await startHarness({ HOME: home });
+  const row = (await h.json("/api/spend-limits")).limits.find((limit: any) => limit.instanceId === "grok");
+  assert.equal(row.reached, true, "the fixture did not actually reach the engine limit");
+  assert.ok(await waitFor(() => fake.sent(PICKUP) === 1), "the interrupted work did not retain its exemption");
+  await idle(h, bot);
+  const fresh = await h.fetch(`/api/bots/${other.id}/messages`, { method: "POST", body: JSON.stringify({ text: "NEW-WORK" }) });
+  assert.equal(fresh.status, 409);
+  assert.match((await fresh.json()).error, /spending limit/);
+  assert.equal(fake.sent("NEW-WORK"), 0, "the control was admitted despite the same limit");
+  await h.crash();
+  h = await startHarness({ HOME: home });
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 1);
+});
+
+test("a member's interrupted turn keeps its requester and exemption, and its Continue does not expose the step", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  mkdirSync(join(home, ".bloks"), { recursive: true });
+  const licence = await teamPlan();
+  const fake = await fakeProvider(t);
+  writeFileSync(join(home, ".bloks", "config.json"), JSON.stringify({ remote: { enabled: true }, ...licence.config }));
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    licence.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const start = async () => (h = await startHarness({ HOME: home, ...licence.env }));
+  await start();
+  const bot = await agentOn(h, fake.port, "Ivy");
+  const made = await h.json("/api/workspace/invites", { method: "POST", body: JSON.stringify({ role: "member", name: "Sam" }) });
+  const client = new JoinClient(() => "http://127.0.0.1:9");
+  const found = await client.lookup(`${made.invite.link}~${new URL(h.url).host}`) as any;
+  assert.ok(found.ok);
+  assert.equal((await client.claim(found.session, { name: "Sam" }) as any).status, "waiting");
+  assert.equal((await h.fetch(`/api/workspace/requests/${made.invite.id}/approve`, { method: "POST" })).status, 200);
+  const joined = await client.status(found.session) as any;
+  assert.equal(joined.status, "approved");
+  const member = joined.credentials as { deviceToken: string; personId: string };
+  const path = `/api/member/agents/${bot.id}/private/messages`;
+  const asMember = (method = "GET", body?: unknown) => h.fetchRemote(path, { method, token: member.deviceToken, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  assert.equal((await asMember("POST", { text: "MEMBER-ORIGINAL" })).status, 202);
+  assert.ok(await waitFor(() => fake.sent("MEMBER-ORIGINAL") === 1), h.logs());
+  const original = inFlight(home).find((turn) => turn.botId === bot.id);
+  assert.equal(original.requester, member.personId);
+  assert.equal((await h.fetch(`/api/workspace/members/${member.personId}`, { method: "PATCH", body: JSON.stringify({ limits: { monthlyUsd: 0 } }) })).status, 200);
+  await h.crash();
+  const turns = inFlight(home);
+  turns.find((turn) => turn.botId === bot.id).tool = "PRIVATE-STEP-FIXTURE";
+  writeFileSync(inFlightFile(home), JSON.stringify(turns));
+  await start();
+  assert.ok(await waitFor(() => fake.sent(PICKUP) === 1), "the member's interrupted work did not retain its exemption");
+  const continued = inFlight(home).find((turn) => turn.botId === bot.id);
+  assert.equal(continued.requester, member.personId);
+  assert.equal(continued.laneId, original.laneId);
+  const fresh = await asMember("POST", { text: "MEMBER-NEW" });
+  assert.equal(fresh.status, 402);
+  assert.match(fresh.body.error, /monthly limit/);
+  assert.equal(fake.sent("MEMBER-NEW"), 0);
+  // A second interruption asks in the member's lane without naming the
+  // owner's private tool detail. The original requester remains recorded.
+  await h.crash();
+  await start();
+  const offered = await waitFor(async () => (await asMember()).body.messages.find((m: any) => /was cut off again when Bloks stopped/.test(m.text ?? "")));
+  assert.ok(offered);
+  assert.ok(!String(offered.text).includes("PRIVATE-STEP-FIXTURE"));
+  assert.equal(offered.carryOn, undefined, "the existing member view does not expose the owner's Continue control");
+  assert.equal(inFlight(home).find((turn) => turn.botId === bot.id).requester, member.personId);
+  const waiting = inFlight(home).find((turn) => turn.botId === bot.id).waiting;
+  assert.ok(waiting);
+  await h.crash();
+  await start();
+  assert.equal(inFlight(home).find((turn) => turn.botId === bot.id).waiting.noticeId, waiting.noticeId);
+  assert.equal((await asMember()).body.messages.filter((m: any) => m.id === offered.id).length, 1);
+  assert.equal(fake.sent(PICKUP), 1);
 });
 
 test("a room rate refusal ends a pressed pickup even after the brake clears on restart", async (t) => {
