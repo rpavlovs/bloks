@@ -1670,14 +1670,19 @@ message from the person, and the original request is not sent again.
 Sleep is noticed while Bloks runs. A stop is not, so every turn is
 written to `turns-in-flight.json` when it starts and taken out when it
 ends, which makes a crash count as much as a quit. At startup each one
-left is taken off the list and then picked up once, in the same lane,
-room and engine session, for whoever asked for it; queued messages for
-that lane go in the same turn. One somebody stopped, a workflow step, or
-one whose agent was archived is dropped. One left longer than the queued
-message window (twelve hours), or a pickup cut off in its turn, gets a
-notice with Continue instead. Questions and approvals the old engine was
-waiting on are marked cut off, and `/respond` delivers nothing for an ask
-this run did not raise.
+left is picked up once, in the same lane, room and engine session, for
+whoever asked for it; queued messages for that lane go in the same turn.
+It stays on the list, marked, until that turn takes its place there,
+which is written before the engine hears a word, so when Bloks stops
+before then the next start makes the pickup. If the list cannot be
+written, the pickup does not start and the person is told. One somebody
+stopped, a workflow step, or one whose agent was archived is dropped.
+These get a notice with Continue instead: one left longer than the
+queued message window (twelve hours), a pickup cut off in its turn, and
+one turned away before it began, by a paused engine say. Pressing
+Continue is that same pickup, written down before it starts. Questions
+and approvals the old engine was waiting on are marked cut off, and
+`/respond` delivers nothing for an ask this run did not raise.
 
 A settings change rebuilds only the engines it changes (a custom
 endpoint, a key, a provider connected), and the rest keep running. A

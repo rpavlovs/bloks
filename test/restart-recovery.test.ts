@@ -8,7 +8,7 @@
 // away, stays that way; and after too long away the person decides.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -176,4 +176,627 @@ test("after too long away the person decides, an old card answers nothing, and s
   assert.ok(!pickup.includes("Said to you since"), "words set aside as unsent went in anyway");
   messages = await messagesOf(second, bot);
   assert.equal(messages.find((m) => m.id === offered.id).carryOn.done, true, "the button stayed after it was used");
+});
+
+// ── Bloks stopping again, while it is picking a turn up ────────────────
+
+/** A turn cut off by a crash in a conversation too long for its model to
+ * read, so whatever picks it up has it summarised first. The provider
+ * holds that summary: the pickup is on its way, its engine has not heard
+ * a word of it, and a test can stop Bloks right there. */
+async function cutOffInALongTalk(t: { after: (fn: () => unknown) => void }, newerWords = true) {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  const fake = await fakeProvider(t);
+  let h!: Harness;
+  // the last server first, then its home (see the first test)
+  t.after(async () => {
+    await h?.stop();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const start = async () => (h = await startHarness({ HOME: home }));
+
+  await start();
+  const bot = await agentOn(h, fake.port, "Ivy");
+  // a name the table of models does not know gets a small window
+  await h.fetch(`/api/bots/${bot.id}`, { method: "PATCH", body: JSON.stringify({ modelSelection: { instanceId: "grok", model: "small-model" } }) });
+  await h.fetch(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "WRITE-THE-REPORT" }) });
+  assert.ok(await waitFor(() => fake.sent("WRITE-THE-REPORT") === 1), "the turn never started");
+  if (newerWords) {
+    const queued = await h.json(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "NEWER-WORDS" }) });
+    assert.equal(queued.queued, true);
+  }
+  await h.crash();
+  const file = join(home, ".bloks", `messages-${bot.threadId}.json`);
+  const list = JSON.parse(readFileSync(file, "utf8"));
+  const before = ["x".repeat(99_000), "two", "three", "four", "five", "six", "seven", "eight"].map((text, i) => ({
+    id: `long-ago-${i}`, role: i % 2 ? "bot" : "user", kind: "text", text, at: list[0].at - 100 + i,
+  }));
+  writeFileSync(file, JSON.stringify([...before, ...list]));
+
+  return {
+    home,
+    bot,
+    fake,
+    start,
+    server: () => h,
+    /** Bloks started again, up to where the pickup waits for its summary. */
+    startPickingUp: async () => {
+      fake.state.folding = "hold";
+      const asked = fake.state.folds.length;
+      await start();
+      assert.ok(await waitFor(() => fake.state.folds.length > asked), "nothing was being picked up, so this proves nothing");
+      assert.equal(fake.sent(PICKUP), 0, "the engine heard the pickup before it was ready");
+    },
+    /** What waits for a summary goes on without one. */
+    letGo: () => {
+      fake.state.folding = "fail";
+      fake.state.folds.splice(0).forEach((release) => release());
+    },
+    offers: async () => (await messagesOf(h, bot)).filter((m) => m.kind === "notice" && m.carryOn),
+  };
+}
+/** Long enough for a pickup nobody expects to have happened. */
+const quiet = () => new Promise((r) => setTimeout(r, 1_500));
+const inFlightFile = (home: string) => join(home, ".bloks", "turns-in-flight.json");
+/** As though Bloks had been away overnight: too long to pick up unasked. */
+const awayOvernight = (home: string) =>
+  writeFileSync(inFlightFile(home), JSON.stringify(inFlight(home).map((turn) => ({ ...turn, seenAt: Date.now() - 13 * 60 * 60_000 }))));
+/** The list of turns in flight takes no more writes, as on a full disk,
+ * and keeps what it last had. What this returns puts it back. */
+const jam = (home: string) => {
+  const file = inFlightFile(home);
+  renameSync(file, `${file}.kept`);
+  mkdirSync(file);
+  return () => {
+    rmSync(file, { recursive: true, force: true });
+    renameSync(`${file}.kept`, file);
+  };
+};
+
+for (const how of ["crash", "stop"] as const) test(`a pickup cut off before its turn starts is made at the next start, once (${how})`, async (t) => {
+  const { home, bot, fake, start, startPickingUp, letGo, offers, server } = await cutOffInALongTalk(t);
+  await startPickingUp();
+  // what the next start finds: the same turn, for the same person, being picked up
+  assert.deepEqual(inFlight(home).map(({ laneId, requester, picking }) => ({ laneId, requester, picking })), [{ laneId: bot.threadId, requester: "owner", picking: true }]);
+  await server()[how]();
+  letGo();
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 0, "the pickup went on without Bloks");
+
+  fake.state.answerAtOnce = true;
+  await start();
+  assert.ok(await waitFor(() => fake.sent(PICKUP) >= 1), "the turn was lost with the pickup that never started");
+  await idle(server(), bot);
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 1, "picked up more than once");
+  // the same pickup the first start would have made
+  const pickup = fake.state.calls.find((c) => c.includes(PICKUP))!;
+  assert.ok(pickup.includes("NEWER-WORDS"), "what was queued did not join the pickup");
+  assert.equal(fake.state.calls.length, 2, "a turn of its own started beside the pickup");
+  const messages = await messagesOf(server(), bot);
+  assert.equal(messages.filter((m) => m.role === "user" && m.text === "WRITE-THE-REPORT").length, 1);
+  assert.equal(messages.filter((m) => m.role === "bot" && m.text === "Done.").length, 1);
+  assert.equal((await offers()).length, 0, "asked about a pickup it could make");
+  assert.deepEqual(inFlight(home), [], "the pickup ended and left nothing behind");
+
+  await server().crash();
+  await start();
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 1, "a later start picked the same turn up again");
+});
+
+test("a pickup Bloks keeps stopping before it starts is made, once, by the first start that gets that far", async (t) => {
+  const { home, bot, fake, start, startPickingUp, letGo, offers, server } = await cutOffInALongTalk(t);
+  for (let stops = 0; stops < 2; stops++) {
+    await startPickingUp();
+    await server().crash();
+  }
+  // a summary was asked for each time; the engine was handed nothing
+  assert.equal(fake.state.folds.length, 2);
+  assert.equal(fake.sent(PICKUP), 0);
+
+  letGo();
+  fake.state.answerAtOnce = true;
+  await start();
+  assert.ok(await waitFor(() => fake.sent(PICKUP) >= 1), "the turn was lost");
+  await idle(server(), bot);
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 1, "picked up more than once");
+  assert.ok(fake.state.calls.find((c) => c.includes(PICKUP))!.includes("NEWER-WORDS"), "what was queued did not join the pickup");
+  assert.equal((await offers()).length, 0, "asked about a pickup it could make");
+  assert.deepEqual(inFlight(home), []);
+});
+
+test("Continue waits through a restart, is one pickup however often it is pressed, and is not lost to Bloks stopping before it starts", async (t) => {
+  const { home, bot, fake, start, letGo, offers, server } = await cutOffInALongTalk(t, false);
+  awayOvernight(home);
+  await start();
+  const offered = await waitFor(async () => (await offers())[0]);
+  assert.ok(offered, "the turn was lost");
+  assert.match(offered.text, /more than 12 hours ago/);
+  await server().crash();
+
+  // it waits through another restart, the same one, and starts nothing
+  await start();
+  await quiet();
+  assert.deepEqual((await offers()).map((m) => [m.id, m.carryOn.done]), [[offered.id, undefined]]);
+  assert.equal(fake.sent(PICKUP), 0);
+  assert.equal(fake.state.folds.length, 0, "set out on a pickup nobody asked for");
+
+  // pressed twice at once, it is one pickup
+  fake.state.folding = "hold";
+  const press = () => server().fetch(`/api/threads/${bot.threadId}/carry-on`, { method: "POST", body: JSON.stringify({ noticeId: offered.id }) });
+  const pressed = await Promise.all([press(), press()]);
+  assert.deepEqual(pressed.map((r) => r.status).sort(), [200, 409]);
+  assert.ok(await waitFor(() => fake.state.folds.length > 0), "Continue did not set out on a pickup");
+  // and Bloks stopping before it starts leaves what the person asked for to be done
+  await server().crash();
+
+  letGo();
+  fake.state.answerAtOnce = true;
+  await start();
+  assert.ok(await waitFor(() => fake.sent(PICKUP) >= 1), "Continue was lost with the pickup that never started");
+  await idle(server(), bot);
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 1);
+  assert.deepEqual((await offers()).map((m) => [m.id, m.carryOn.done]), [[offered.id, true]]);
+  assert.equal((await press()).status, 409, "a used Continue started something");
+  assert.deepEqual(inFlight(home), []);
+});
+
+test("a pickup does not begin on Bloks' way out, where nothing would remember it", { skip: process.platform === "win32" }, async (t) => {
+  const { home, bot, fake, start, startPickingUp, letGo, server } = await cutOffInALongTalk(t);
+  // an engine deaf to SIGTERM, which Bloks gives a moment before it kills it
+  writeFileSync(
+    join(home, "deaf-claude.mjs"),
+    `#!${process.execPath}
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("2.1.299 (Claude Code)"); process.exit(0); }
+if (args[0] === "auth") { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
+process.on("SIGTERM", () => {});
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sess-deaf", model: "claude-sonnet-5" }));
+writeFileSync(${JSON.stringify(join(home, "deaf.txt"))}, "here");
+setTimeout(() => process.exit(0), 20_000);
+`,
+    { mode: 0o755 },
+  );
+  const config = join(home, ".bloks", "config.json");
+  const saved = JSON.parse(readFileSync(config, "utf8"));
+  saved.instances = { ...saved.instances, claude: { driver: "claudeAgent", config: { cli: join(home, "deaf-claude.mjs") } } };
+  writeFileSync(config, JSON.stringify(saved));
+
+  await startPickingUp();
+  const { bot: deaf } = await server().json("/api/bots", { method: "POST", body: JSON.stringify({ name: "Deaf" }) });
+  await server().fetch(`/api/bots/${deaf.id}`, { method: "PATCH", body: JSON.stringify({ modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } }) });
+  await server().fetch(`/api/bots/${deaf.id}/messages`, { method: "POST", body: JSON.stringify({ text: "take your time" }) });
+  assert.ok(await waitFor(() => existsSync(join(home, "deaf.txt"))), "the engine that keeps Bloks waiting never started");
+  const stopping = server().stop();
+  // the summary comes back with Bloks still on its way out
+  letGo();
+  await stopping;
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 0, "a pickup began that no start would know of");
+
+  fake.state.answerAtOnce = true;
+  await start();
+  assert.ok(await waitFor(() => fake.sent(PICKUP) >= 1), "the turn was lost on the way out");
+  await idle(server(), bot);
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 1, "picked up more than once");
+  assert.ok(fake.state.calls.find((c) => c.includes(PICKUP))!.includes("NEWER-WORDS"), "what was queued was used up on the way out");
+});
+
+test("a pickup cut off once it is written down, before its engine hears a word, is left to the person", { skip: process.platform === "win32" }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  const fake = await fakeProvider(t);
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  // A git that knows no repository, and that holds the look at the folder
+  // a turn takes once it is written down and before its engine hears a
+  // word, while it is asked to (Bloks gives that look five seconds).
+  const bin = join(home, "bin");
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, "git"),
+    `#!/bin/sh\ncase "$*" in *ls-files*) if [ -e "${join(home, "hold")}" ]; then : > "${join(home, "held")}"; exec /bin/sleep 8; fi;; esac\nexit 128\n`,
+    { mode: 0o755 },
+  );
+  const start = async () => (h = await startHarness({ HOME: home, PATH: bin }));
+  const offers = async () => (await messagesOf(h, bot)).filter((m) => m.kind === "notice" && m.carryOn);
+
+  await start();
+  const bot = await agentOn(h, fake.port, "Ivy");
+  await h.fetch(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "WRITE-THE-REPORT" }) });
+  assert.ok(await waitFor(() => fake.sent("WRITE-THE-REPORT") === 1), "the turn never started");
+  await h.crash();
+
+  writeFileSync(join(home, "hold"), "");
+  await start();
+  assert.ok(await waitFor(() => existsSync(join(home, "held"))), "the pickup never got as far as its look at the folder");
+  await new Promise((r) => setTimeout(r, 1_000));
+  assert.equal(fake.sent(PICKUP), 0, "the engine heard the pickup before Bloks could be stopped");
+  assert.deepEqual(inFlight(home).map(({ carriedOn, picking }) => ({ carriedOn, picking })), [{ carriedOn: true, picking: undefined }], "not yet written down");
+  await h.crash();
+
+  rmSync(join(home, "hold"));
+  await start();
+  const offered = await waitFor(async () => (await offers())[0]);
+  assert.ok(offered, "the turn was lost");
+  assert.match(offered.text, /^Ivy was cut off again when Bloks stopped/);
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 0, "picked up again without anybody asking");
+});
+
+test("a pickup cut off in its turn is one Continue, which names the step nobody saw finish", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  const fake = await fakeProvider(t);
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  fake.state.askOn = "DECIDE-SHIP";
+  h = await startHarness({ HOME: home });
+  const bot = await agentOn(h, fake.port, "Kat");
+  await h.fetch(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "DECIDE-SHIP" }) });
+  const card = await waitFor(async () => (await messagesOf(h, bot)).find((m) => m.kind === "options" && m.card?.requestId)?.card);
+  assert.ok(card, "no question card appeared");
+  await h.crash();
+
+  // picked up, and cut off before it did anything of its own
+  h = await startHarness({ HOME: home });
+  assert.ok(await waitFor(() => fake.sent(PICKUP) === 1), "the cut-off turn was never picked up");
+  await h.crash();
+
+  h = await startHarness({ HOME: home });
+  const offers = async () => (await messagesOf(h, bot)).filter((m) => m.kind === "notice" && m.carryOn);
+  const offered = await waitFor(async () => (await offers())[0]);
+  assert.ok(offered, "no Continue was offered");
+  assert.equal(
+    offered.text,
+    "Kat was cut off again when Bloks stopped, while picking up from the last time, so it has not picked up on its own. " +
+      "The step running when it stopped was: ask_user. Whether it finished is not known.",
+  );
+  await quiet();
+  await h.crash();
+
+  h = await startHarness({ HOME: home });
+  await quiet();
+  assert.deepEqual((await offers()).map((m) => [m.id, m.carryOn.done]), [[offered.id, undefined]], "the Continue did not wait through a restart as it was");
+  assert.equal(fake.sent(PICKUP), 1, "picked up again without anybody asking");
+  // the question the first turn asked is nobody's to answer now
+  const answered = await h.json(`/api/bots/${bot.id}/respond`, {
+    method: "POST",
+    body: JSON.stringify({ requestId: card.requestId, behavior: "answer", message: "Yes" }),
+  });
+  assert.equal(answered.outcome, "unavailable");
+
+  fake.state.answerAtOnce = true;
+  assert.equal((await h.fetch(`/api/threads/${bot.threadId}/carry-on`, { method: "POST", body: JSON.stringify({ noticeId: offered.id }) })).status, 200);
+  assert.ok(await waitFor(() => fake.sent(PICKUP) === 2), "Continue did not pick the turn up");
+  assert.ok(fake.state.calls.at(-1)!.includes("The step running when it stopped was: ask_user."), "the agent was not told which step to check");
+  await idle(h, bot);
+  assert.deepEqual(inFlight(home), []);
+});
+
+test("only the owner's own conversation is told which step a cut-off pickup was on", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  const fake = await fakeProvider(t);
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  h = await startHarness({ HOME: home });
+  const own = await agentOn(h, fake.port, "Ivy");
+  const member = await agentOn(h, fake.port, "Kat");
+  const team = await agentOn(h, fake.port, "Lea");
+  // a room holds two agents at least; only the one named is woken
+  const other = await agentOn(h, fake.port, "Max");
+  const { blok: room } = await h.json("/api/bloks", { method: "POST", body: JSON.stringify({ name: "Launch", memberIds: [member.id, other.id] }) });
+  await h.fetch(`/api/bots/${own.id}/messages`, { method: "POST", body: JSON.stringify({ text: "WRITE-THE-REPORT" }) });
+  await h.fetch(`/api/bloks/${room.id}/messages`, { method: "POST", body: JSON.stringify({ text: "@Kat WRITE-THE-NOTES" }) });
+  await h.fetch(`/api/bots/${team.id}/messages`, { method: "POST", body: JSON.stringify({ text: "WRITE-THE-PLAN" }) });
+  assert.ok(await waitFor(() => fake.sent("WRITE-THE-REPORT") === 1 && fake.sent("WRITE-THE-NOTES") === 1 && fake.sent("WRITE-THE-PLAN") === 1), "a turn never started");
+  await h.crash();
+  // each a pickup cut off in its turn while a step ran
+  writeFileSync(inFlightFile(home), JSON.stringify(inFlight(home).map((turn) => ({ ...turn, carriedOn: true, tool: "Bash: npm publish" }))));
+  // and Lea's conversation is its team's, which others read
+  const botsFile = join(home, ".bloks", "bots.json");
+  const bots = JSON.parse(readFileSync(botsFile, "utf8"));
+  bots.find((b: any) => b.id === team.id).tasks.find((lane: any) => lane.id === team.threadId).team = true;
+  writeFileSync(botsFile, JSON.stringify(bots, null, 2));
+
+  h = await startHarness({ HOME: home });
+  const offer = async (thread: string) =>
+    (await h.json(thread === room.id ? `/api/bloks/${room.id}/messages?limit=50` : `/api/bots/${bots.find((b: any) => b.tasks.some((lane: any) => lane.id === thread)).id}/messages?thread=${thread}&limit=50`))
+      .messages.find((m: any) => m.kind === "notice" && m.carryOn)?.text;
+  const step = " The step running when it stopped was: Bash: npm publish. Whether it finished is not known.";
+  const again = (name: string) => `${name} was cut off again when Bloks stopped, while picking up from the last time, so it has not picked up on its own.`;
+  assert.equal(await waitFor(() => offer(own.threadId)), again("Ivy") + step);
+  assert.equal(await waitFor(() => offer(room.id)), again("Kat"), "the room was told the step");
+  assert.equal(await waitFor(() => offer(team.threadId)), again("Lea"), "the team's conversation was told the step");
+  assert.equal(fake.sent(PICKUP), 0);
+});
+
+test("a pickup goes on in the engine session it was cut off in, made by the next start or pressed", { skip: process.platform === "win32" }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  // A Claude Code that writes down which session each call was in, and
+  // keeps a turn running when it is told to (HOLD-ON).
+  const calls = join(home, "calls.jsonl");
+  const cli = join(home, "claude.mjs");
+  writeFileSync(
+    cli,
+    `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("2.1.299 (Claude Code)"); process.exit(0); }
+if (args[0] === "auth") { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
+const value = (flag) => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+const session = value("--resume") ?? value("--session-id");
+const out = (frame) => console.log(JSON.stringify(frame));
+let input = "";
+process.stdin.on("data", (chunk) => {
+  input += chunk;
+  for (const line of input.split(String.fromCharCode(10)).slice(0, -1)) {
+    const frame = JSON.parse(line);
+    if (frame.type !== "user") continue;
+    process.stdin.removeAllListeners("data");
+    const text = JSON.stringify(frame.message.content);
+    appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ resumed: args.includes("--resume"), session, text }) + String.fromCharCode(10));
+    out({ type: "system", subtype: "init", session_id: session, model: "claude-sonnet-5" });
+    if (text.includes("HOLD-ON")) return void setTimeout(() => process.exit(0), 20_000);
+    out({ type: "assistant", session_id: session, message: { id: "m1", model: "claude-sonnet-5", role: "assistant", content: [{ type: "text", text: "Done." }], usage: { input_tokens: 1, output_tokens: 1 } } });
+    return out({ type: "result", subtype: "success", is_error: false, num_turns: 1, duration_api_ms: 1, total_cost_usd: 0, session_id: session, result: "Done." });
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  mkdirSync(join(home, ".bloks"), { recursive: true });
+  writeFileSync(join(home, ".bloks", "config.json"), JSON.stringify({ instances: { claude: { driver: "claudeAgent", config: { cli, permissionMode: "bypassPermissions" } } } }));
+  const said = (): Array<{ resumed: boolean; session?: string; text: string }> =>
+    existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+  const asked = (words: string) => said().filter((call) => call.text.includes(words));
+  const start = async () => (h = await startHarness({ HOME: home }));
+
+  await start();
+  const { bot } = await h.json("/api/bots", { method: "POST", body: JSON.stringify({ name: "Ivy" }) });
+  await h.fetch(`/api/bots/${bot.id}`, { method: "PATCH", body: JSON.stringify({ modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } }) });
+  await h.fetch(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "HOLD-ON while you write the report" }) });
+  assert.ok(await waitFor(() => asked("HOLD-ON").length === 1), "the turn never started");
+  const session = asked("HOLD-ON")[0].session;
+  assert.ok(session, "the engine was given no session");
+  await h.crash();
+
+  // left as a start that got no further than setting out on it leaves it
+  writeFileSync(inFlightFile(home), JSON.stringify(inFlight(home).map((turn) => ({ ...turn, picking: true }))));
+  await start();
+  assert.ok(await waitFor(() => asked(PICKUP).length === 1), "the pickup was not made");
+  await idle(h, bot);
+  assert.deepEqual(asked(PICKUP).map(({ resumed, session }) => ({ resumed, session })), [{ resumed: true, session }], "picked up in another session");
+
+  // and pressed, after too long away
+  await h.fetch(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "HOLD-ON while you write more" }) });
+  assert.ok(await waitFor(() => asked("HOLD-ON").length === 2), "the turn never started");
+  await h.crash();
+  awayOvernight(home);
+  await start();
+  const offered = await waitFor(async () => (await messagesOf(h, bot)).find((m) => m.kind === "notice" && m.carryOn && !m.carryOn.done));
+  assert.ok(offered, "no Continue was offered");
+  assert.equal((await h.fetch(`/api/threads/${bot.threadId}/carry-on`, { method: "POST", body: JSON.stringify({ noticeId: offered.id }) })).status, 200);
+  assert.ok(await waitFor(() => asked(PICKUP).length === 2), "Continue did not pick the turn up");
+  await idle(h, bot);
+  assert.deepEqual(said().map((call) => call.session), said().map(() => session), "a turn of this conversation went on in another session");
+  assert.deepEqual(inFlight(home), []);
+});
+
+for (const by of ["Stop", "the wheel", "an archive"] as const) for (const then of ["goes on", "crashes"] as const) {
+  test(`a pickup stopped before its turn starts stays stopped (${by}, and Bloks ${then})`, async (t) => {
+    const { home, bot, fake, start, startPickingUp, letGo, offers, server } = await cutOffInALongTalk(t);
+    await startPickingUp();
+    const said =
+      by === "an archive"
+        ? await server().fetch(`/api/bots/${bot.id}`, { method: "DELETE" })
+        : await server().fetch(`/api/bots/${bot.id}/${by === "Stop" ? "interrupt" : "wheel"}`, { method: "POST", body: JSON.stringify({}) });
+    assert.equal(said.status, 200);
+    fake.state.answerAtOnce = true;
+    if (then === "crashes") await server().crash();
+    letGo();
+    if (then === "crashes") await start();
+    await quiet();
+    assert.equal(fake.sent(PICKUP), 0, "a pickup somebody stopped went on");
+    assert.equal((await offers()).length, 0);
+    assert.equal(inFlight(home).filter((turn) => turn.carriedOn || turn.picking).length, 0, "still waiting to be picked up");
+    // turned away by the wheel or the archive, it says so where it was cut off
+    if (by !== "Stop" && then === "goes on") {
+      const why = by === "the wheel" ? /Hand the wheel back to let it work/ : /is archived\. Restore it to give it work/;
+      assert.ok((await messagesOf(server(), bot)).some((m) => m.kind === "notice" && why.test(m.text)), "nobody was told why it did not pick up");
+    }
+  });
+}
+
+/** An agent cut off by a crash, with its engine paused for an hour, which
+ * a restart does not end. */
+async function cutOffWhilePaused(t: { after: (fn: () => unknown) => void }, newerWords = false) {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  const fake = await fakeProvider(t);
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  h = await startHarness({ HOME: home });
+  const bot = await agentOn(h, fake.port, "Ivy");
+  await h.fetch(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "WRITE-THE-REPORT" }) });
+  assert.ok(await waitFor(() => fake.sent("WRITE-THE-REPORT") === 1), "the turn never started");
+  if (newerWords) assert.equal((await h.json(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "NEWER-WORDS" }) })).queued, true);
+  // what runs goes on through a pause
+  const { pause } = await h.json("/api/engine-pauses", { method: "POST", body: JSON.stringify({ what: { instanceId: "grok" }, agents: [bot.id], minutes: 60 }) });
+  await h.crash();
+
+  fake.state.answerAtOnce = true;
+  h = await startHarness({ HOME: home });
+  const offers = async () => (await messagesOf(h, bot)).filter((m) => m.kind === "notice" && m.carryOn);
+  const offered = await waitFor(async () => (await offers())[0]);
+  assert.ok(offered, "the turn was turned away and nobody was told");
+  assert.match(offered.text, /^Ivy could not pick up where it left off: .*paused/);
+  assert.equal(fake.sent(PICKUP), 0);
+  return { home, bot, fake, offers, server: () => h, unpause: () => h.fetch(`/api/engine-pauses/${pause.id}`, { method: "DELETE" }) };
+}
+
+test("a pickup whose engine is paused says so and waits for the person", async (t) => {
+  const { home, bot, fake, offers, server, unpause } = await cutOffWhilePaused(t);
+  // nothing of it holds up a restart
+  assert.equal((await server().json("/api/maintenance/drain", { method: "POST", body: JSON.stringify({ seconds: 60 }) })).idle, true);
+  await server().fetch("/api/maintenance/drain", { method: "DELETE" });
+
+  // pressed too early, it is offered again, and the first one is used up
+  const press = async () => server().fetch(`/api/threads/${bot.threadId}/carry-on`, { method: "POST", body: JSON.stringify({ noticeId: (await offers()).at(-1).id }) });
+  assert.equal((await press()).status, 200);
+  assert.ok(await waitFor(async () => (await offers()).length === 2), "Continue was used up by a pause");
+  assert.deepEqual((await offers()).map((m) => Boolean(m.carryOn.done)), [true, false]);
+  const first = (await offers())[0];
+  assert.equal((await server().fetch(`/api/threads/${bot.threadId}/carry-on`, { method: "POST", body: JSON.stringify({ noticeId: first.id }) })).status, 409, "an old Continue took up the new one");
+
+  await unpause();
+  assert.equal((await press()).status, 200);
+  assert.ok(await waitFor(() => fake.sent(PICKUP) === 1), "Continue did not pick the turn up");
+  await idle(server(), bot);
+  assert.deepEqual((await offers()).map((m) => Boolean(m.carryOn.done)), [true, true]);
+  assert.deepEqual(inFlight(home), []);
+});
+
+test("a pickup turned away keeps the words that waited for it, and they go once", async (t) => {
+  const { bot, fake, server, unpause } = await cutOffWhilePaused(t, true);
+  const newer = async () => (await messagesOf(server(), bot)).find((m) => m.text === "NEWER-WORDS");
+  await quiet();
+  assert.equal((await newer()).queued, true, "the words that waited were used up by a pickup that never began");
+  assert.equal(fake.sent("NEWER-WORDS"), 0);
+
+  await unpause();
+  assert.ok(await waitFor(() => fake.sent("NEWER-WORDS") >= 1), "the words that waited never went");
+  await idle(server(), bot);
+  await quiet();
+  assert.equal(fake.sent("NEWER-WORDS"), 1, "the words that waited went twice");
+  assert.equal((await newer()).queued, false);
+});
+
+test("one Continue is offered, whatever Bloks stopped between, and pressing an old one takes up nothing", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  const fake = await fakeProvider(t);
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  h = await startHarness({ HOME: home });
+  const bot = await agentOn(h, fake.port, "Ivy");
+  const offers = async () => (await messagesOf(h, bot)).filter((m) => m.kind === "notice" && m.carryOn);
+  const open = async () => (await offers()).filter((m) => !m.carryOn.done);
+  await h.fetch(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "WRITE-THE-REPORT" }) });
+  assert.ok(await waitFor(() => fake.sent("WRITE-THE-REPORT") === 1), "the turn never started");
+  await h.crash();
+  // picked up, and cut off in its turn
+  h = await startHarness({ HOME: home });
+  assert.ok(await waitFor(() => fake.sent(PICKUP) === 1), "the cut-off turn was never picked up");
+  await h.crash();
+
+  // its Continue written, and Bloks gone before the list said so
+  h = await startHarness({ HOME: home });
+  const orphan = await waitFor(async () => (await offers())[0]);
+  assert.ok(orphan, "no Continue was offered");
+  await h.crash();
+  writeFileSync(inFlightFile(home), JSON.stringify(inFlight(home).map(({ waiting: _waiting, ...turn }) => turn)));
+  h = await startHarness({ HOME: home });
+  assert.ok(await waitFor(async () => (await offers()).length === 2), "the Continue went missing");
+  assert.deepEqual((await open()).length, 1, "more than one Continue for one turn");
+  const offered = (await open())[0];
+  assert.notEqual(offered.id, orphan.id);
+  await h.crash();
+
+  // the list says so, and Bloks gone before the notice was kept
+  const file = join(home, ".bloks", `messages-${bot.threadId}.json`);
+  writeFileSync(file, JSON.stringify(JSON.parse(readFileSync(file, "utf8")).filter((m: any) => m.id !== offered.id)));
+  h = await startHarness({ HOME: home });
+  assert.ok(await waitFor(async () => (await open()).length === 1), "the Continue was lost with its notice");
+  const last = (await open())[0];
+  assert.equal(fake.sent(PICKUP), 1, "picked up again without anybody asking");
+
+  // the one pressed is the one that counts
+  fake.state.answerAtOnce = true;
+  const press = (noticeId: string) => h.fetch(`/api/threads/${bot.threadId}/carry-on`, { method: "POST", body: JSON.stringify({ noticeId }) });
+  assert.equal((await press(orphan.id)).status, 409, "an old Continue took up the new one");
+  assert.equal((await open()).length, 1);
+  assert.equal((await press(last.id)).status, 200);
+  assert.ok(await waitFor(() => fake.sent(PICKUP) === 2), "Continue did not pick the turn up");
+  await idle(h, bot);
+  assert.equal((await open()).length, 0);
+  assert.deepEqual(inFlight(home), []);
+});
+
+test("a pickup, and a press of Continue, count only once they are written down", async (t) => {
+  const { home, bot, fake, start, startPickingUp, letGo, offers, server } = await cutOffInALongTalk(t, false);
+  const open = async () => (await offers()).filter((m) => !m.carryOn.done);
+  // set out on, and its turn not written when it begins
+  await startPickingUp();
+  const unjam = jam(home);
+  letGo();
+  const turnedAway = await waitFor(async () => (await open())[0]);
+  assert.ok(turnedAway, "a pickup that could not be written was not said to have stopped");
+  assert.match(turnedAway.text, /^Ivy could not pick up where it left off: Bloks could not save that this is being picked up/);
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 0, "the engine was handed a pickup no start would know of");
+  await server().crash();
+  unjam();
+
+  // what the next start finds is the pickup, still to be made, and made once
+  fake.state.answerAtOnce = true;
+  await start();
+  assert.ok(await waitFor(() => fake.sent(PICKUP) >= 1), "the turn was lost");
+  await idle(server(), bot);
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 1, "picked up more than once");
+  assert.equal((await open()).length, 0, "a Continue was left for a pickup that was made");
+
+  // and a Continue pressed, the press not written
+  fake.state.answerAtOnce = false;
+  await server().fetch(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "WRITE-MORE" }) });
+  assert.ok(await waitFor(() => fake.sent("WRITE-MORE") === 1), "the turn never started");
+  await server().crash();
+  awayOvernight(home);
+  await start();
+  const offered = await waitFor(async () => (await open())[0]);
+  assert.ok(offered, "the turn was lost");
+  const again = jam(home);
+  const press = () => server().fetch(`/api/threads/${bot.threadId}/carry-on`, { method: "POST", body: JSON.stringify({ noticeId: offered.id }) });
+  const refused = await press();
+  assert.equal(refused.status, 500);
+  assert.match((await refused.json()).error, /could not save/);
+  await quiet();
+  assert.equal((await press()).status, 500, "a press that was not written used the Continue up");
+  assert.equal(fake.sent(PICKUP), 1, "a press that was not written started a pickup");
+  assert.deepEqual((await open()).map((m) => m.id), [offered.id], "the Continue was used up");
+  // what the next start finds is the same Continue, waiting for the person
+  await server().crash();
+  again();
+  await start();
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 1, "a press that was not written was made by the next start");
+  assert.deepEqual((await open()).map((m) => m.id), [offered.id], "the Continue did not wait through the restart");
+
+  fake.state.answerAtOnce = true;
+  assert.equal((await press()).status, 200);
+  assert.ok(await waitFor(() => fake.sent(PICKUP) === 2), "Continue did not pick the turn up");
+  await idle(server(), bot);
+  assert.deepEqual(inFlight(home), []);
 });

@@ -594,9 +594,11 @@ import { engineReport, TurnLogStore, type Outcome, type TurnLog } from "./engine
 import {
   carryOnTarget,
   carryOnText,
+  cutOffAgainNotice,
   cutOffNotice,
   cutOffWaitingNotice,
   engineGoneNotice,
+  notPickedUpNotice,
   recoveryFor,
   sessionRef,
   TurnsInFlight,
@@ -7213,7 +7215,7 @@ function noteWake() {
  * agent has to read it before acting on a plan made without it.
  */
 function carryOn(
-  turn: Pick<TurnInFlight, "botId" | "laneId" | "roomId" | "requester" | "byYou" | "tool" | "serviceMessages">,
+  turn: Pick<TurnInFlight, "botId" | "laneId" | "roomId" | "requester" | "byYou" | "tool" | "serviceMessages" | "picking">,
   by: CutOffBy,
   delay = 0,
 ) {
@@ -7240,6 +7242,7 @@ function carryOn(
         const since = steerQueues.get(turn.laneId)?.items ?? [];
         steerQueues.set(turn.laneId, { botId: turn.botId, items: [...waiting.items, ...since] });
       }
+      cutOff.letGo(turn);
       queueStarts.delete(turn.laneId);
       drainSteer(turn.laneId);
       return;
@@ -7275,6 +7278,8 @@ function carryOn(
     void startTurn(turn.botId, text, {
       presetMessage: true,
       carriedOn: true,
+      // after a restart, the record this turn takes the place of
+      ...(turn.picking ? { pickup: turn } : {}),
       telegramMessages: alive.flatMap(({ item }) => item.messageId ? [item.messageId] : []),
       personalMessages: alive.flatMap(({ item }) => item.messageId ? [item.messageId] : []),
       ...carryOnTarget(turn),
@@ -7288,7 +7293,8 @@ function carryOn(
       // under the notice, where the pickup took them
       .then(() => deliverQueued(turn.laneId, alive.flatMap(({ item }) => (item.messageId ? [item.messageId] : []))))
       .catch((e) => {
-        const why = `Could not answer: ${redactSecrets(e instanceof Error ? e.message : String(e))}`;
+        const reason = redactSecrets(e instanceof Error ? e.message : String(e));
+        const why = `Could not answer: ${reason}`;
         telegramReturns.finish(turn.laneId, why, alive.flatMap(({ item }) => item.messageId ? [item.messageId] : []));
         // the phone request whose turn this was picking up is over too
         endTelegramWaits(turn.laneId, why);
@@ -7298,7 +7304,12 @@ function carryOn(
           steerQueues.set(turn.laneId, { botId: turn.botId, items: [...waiting.items, ...since] });
           drainSteer(turn.laneId);
         }
-        sayTurnedAway(threadId, e);
+        // Turned away for anything else (its engine is paused, say), the
+        // notice above would be the last anybody heard of it, so it waits
+        // for the person. Stopped, or told why, it is over.
+        if (!sayTurnedAway(threadId, e) && cutOff.holds(turn)) {
+          offerCarryOn(turn, notPickedUpNotice(store.bot(turn.botId)?.name ?? "The agent", ownerReadsAlone(turn) ? reason.slice(0, 200) : undefined));
+        } else cutOff.letGo(turn);
       })
       .finally(() => { queueStarts.delete(turn.laneId); drainSteer(turn.laneId); });
   };
@@ -7307,27 +7318,58 @@ function carryOn(
   else start();
 }
 
+/** Whether what is said about a cut-off turn is read by the owner alone,
+ * and so may name a step of it or what its engine said. Anybody else who
+ * reads the conversation sees a tool's kind and no more. */
+function ownerReadsAlone(turn: Pick<TurnInFlight, "botId" | "laneId" | "roomId">): boolean {
+  const bot = store.bot(turn.botId);
+  return !turn.roomId && ordinaryWakeLane(bot, bot?.tasks.find((t) => t.id === turn.laneId), isSharedLane(turn.laneId));
+}
+
+/** Leaves a cut-off turn to the person: a notice with a Continue, waiting
+ * through any restart until it is pressed or the conversation goes on. */
+function offerCarryOn(turn: Pick<TurnInFlight, "botId" | "laneId" | "roomId">, text: string, now = Date.now()) {
+  const threadId = turn.roomId ?? turn.laneId;
+  const notice = store.appendMessage(threadId, {
+    role: "bot",
+    kind: "notice",
+    ...(turn.roomId ? { from: turn.botId } : {}),
+    text,
+    carryOn: { laneId: turn.laneId },
+  });
+  cutOff.wait(turn.laneId, { noticeId: notice.id, threadId }, now);
+  broadcast({ kind: "message", threadId, message: notice });
+}
+
 /** A Continue offered for a turn that will not be picked up after all:
- * pressed, or the conversation went on without it. */
-function retireCarryOn(turn: TurnInFlight) {
-  if (!turn.waiting) return;
-  const { threadId, noticeId } = turn.waiting;
-  const patched = store.patchMessage(threadId, noticeId, { carryOn: { laneId: turn.laneId, done: true } });
-  if (patched) broadcast({ kind: "message.patch", threadId, message: patched });
+ * pressed, or the conversation went on without it. Every notice still
+ * offering it stops, but `keep`. */
+function retireCarryOn(turn: Pick<TurnInFlight, "laneId" | "roomId">, keep?: string) {
+  const threadId = turn.roomId ?? turn.laneId;
+  const open = store.messagesFor(threadId).filter((m) => m.carryOn?.laneId === turn.laneId && !m.carryOn.done && m.id !== keep);
+  for (const message of store.patchMessages(threadId, open.map((m) => m.id), () => ({ carryOn: { laneId: turn.laneId, done: true } }))) {
+    broadcast({ kind: "message.patch", threadId, message });
+  }
 }
 
 /**
  * At startup, every turn still on the list was cut off by the last run
  * ending. Each is picked up once, in the same conversation and session,
- * for the same person; or, cut off too long ago, offered to the person
- * with a Continue. Never one somebody stopped, or one whose agent was
- * put away. Runs before queued messages are recovered, so what waited
- * behind a cut-off turn joins its pickup instead of racing it.
+ * for the same person; or, cut off too long ago or while it was being
+ * picked up, offered to the person with a Continue. Never one somebody
+ * stopped, or one whose agent was put away. Runs before queued messages
+ * are recovered, so what waited behind a cut-off turn joins its pickup
+ * instead of racing it.
  */
 function recoverCutOff(now = Date.now()) {
   const picked: TurnInFlight[] = [];
   for (const turn of cutOff.all()) {
-    if (turn.waiting) continue;
+    // One notice offers a Continue. Bloks stopping between writing one and
+    // putting it on the list (offerCarryOn), or between a press and putting
+    // its notice away, leaves another that offers it too.
+    const offered = turn.waiting && store.messagesFor(turn.waiting.threadId).some((m) => m.id === turn.waiting!.noticeId);
+    retireCarryOn(turn, offered ? turn.waiting!.noticeId : undefined);
+    if (offered) continue;
     const agent = store.bot(turn.botId);
     // a rehearsal's copy is the run's to settle, not a turn to resume
     const lane =
@@ -7336,25 +7378,21 @@ function recoverCutOff(now = Date.now()) {
       (!turn.roomId || Boolean(bloks.get(turn.roomId)));
     const next = recoveryFor(turn, now, { agent, lane });
     if (next === "drop") {
-      cutOff.take(turn.laneId);
+      cutOff.end(turn.laneId);
     } else if (next === "ask") {
-      const threadId = turn.roomId ?? turn.laneId;
       const name = agent?.name ?? "The agent";
-      const notice = store.appendMessage(threadId, {
-        role: "bot",
-        kind: "notice",
-        ...(turn.roomId ? { from: turn.botId } : {}),
-        text: turn.carriedOn && now - turn.seenAt <= MAX_QUEUED_RECOVERY_MS
-          ? `${name} was cut off again when Bloks stopped, while picking up from the last time, so it has not picked up on its own.`
+      const recent = now - turn.seenAt <= MAX_QUEUED_RECOVERY_MS;
+      offerCarryOn(
+        turn,
+        recent && turn.carriedOn ? cutOffAgainNotice(name, ownerReadsAlone(turn) ? turn.tool : undefined)
+          : recent && turn.waiting ? notPickedUpNotice(name)
           : cutOffWaitingNotice(name),
-        carryOn: { laneId: turn.laneId },
-      });
-      cutOff.wait(turn.laneId, { noticeId: notice.id, threadId }, now);
+        now,
+      );
     } else {
-      // off the list before anything starts: whatever becomes of this
-      // pickup, no later start makes it again
-      cutOff.take(turn.laneId);
-      picked.push(turn);
+      // on the list until its turn begins, so that Bloks stopping before
+      // then does not lose it
+      picked.push(cutOff.pickUp(turn.laneId)!);
     }
   }
   const pickingUp = new Set(picked.map((turn) => turn.laneId));
@@ -8130,6 +8168,16 @@ function assertServiceTurn(botId: string, taskId: string | undefined, ids: reado
   if (!serviceTurnCurrent(botId, taskId, ids)) throw Object.assign(new Error("The exact service wake destination or its admitted input is no longer available."), { status: 409 });
 }
 
+/** Asked of a pickup after each wait while it gets ready
+ * (startClaimedTurn): it goes no further once it is not the lane's to
+ * make any more, stopped or replaced. On Bloks' way out nothing is written
+ * down, so a pickup that began would be made again by the next start, and
+ * this one waits here for the end instead, which is seconds away. */
+async function pickupGoesOn(pickup: { laneId: string }) {
+  if (cutOff.closed) await new Promise<never>(() => {});
+  if (!cutOff.holds(pickup)) throw new Error("It was stopped before it could pick up where it left off.");
+}
+
 /** Starts a turn (startClaimedTurn). A start that gives up before
  * marking its lane busy (refused, held by a drain, or failed getting
  * ready) lets go of the lane here, and what waited behind it goes, as
@@ -8230,6 +8278,10 @@ async function startClaimedTurn(
     fromSignal?: Message["fromSignal"];
     /** This turn picks up one that was cut off (server/cut-off.ts). */
     carriedOn?: boolean;
+    /** And this is the record of it, picked up after a restart: the turn
+     * takes its place on disk (cutOff.begin), and goes no further once it
+     * is not this one's to make (pickupGoesOn). */
+    pickup?: { laneId: string };
     /** This turn asks again what the lane's last turn was asked, after
      * the conversation was folded to fit, or after it failed. */
     retry?: boolean;
@@ -8593,6 +8645,7 @@ async function startClaimedTurn(
   // stops to ask. Every call still raises an approval (see the driver).
   const roomTools =
     sharing?.ownerTools && ownerToolsSafe(bot) && (await currentPlan()) === "team" ? sharing.ownerTools : undefined;
+  if (opts.pickup) await pickupGoesOn(opts.pickup);
 
   // where the reply lands: the lane's own thread, or the shared room
   const roomId = opts.roomId ?? task.id;
@@ -9106,11 +9159,37 @@ async function startClaimedTurn(
     unmark();
     throw archivedRefusal(bot);
   }
+  if (opts.pickup) await pickupGoesOn(opts.pickup).catch((error) => { unmark(); throw error; });
 
   // A backup engine or a retry after a fold goes on with the turn before
   // it, for whoever asked for that one (a pickup is told who, by the
   // record of the turn it picks up).
   const requester = opts.requester ?? (opts.fallback || opts.retry || opts.carriedOn ? askedLast.get(task.id) : undefined) ?? turnPerson ?? "owner";
+  // What goes on disk before the engine hears a word (cutOff.begin).
+  const inFlight = {
+    laneId: task.id,
+    botId: bot.id,
+    ...(roomId !== task.id ? { roomId } : {}),
+    requester,
+    ...(opts.byYou ? { byYou: true } : {}),
+    ...(opts.serviceMessages ? { serviceMessages: [...opts.serviceMessages] } : {}),
+    instanceId: selection.instanceId,
+    session: sessionRef(task.resumeCursors[selection.instanceId]),
+    startedAt: Date.now(),
+    ...(workflowTurns.has(task.id) ? { workflow: true } : {}),
+    ...(opts.carriedOn ? { carriedOn: true } : {}),
+  };
+  // A pickup takes the place of its record there now, before anything of
+  // it starts, and goes no further if that could not be written: the next
+  // start would make it again.
+  if (opts.pickup) {
+    try {
+      cutOff.begin(inFlight, Date.now(), opts.pickup);
+    } catch (error) {
+      unmark();
+      throw error;
+    }
+  }
   laneRequester.set(task.id, requester);
   laneAudience.set(task.id, telegramAudience(personSource ?? groupSource));
   if (groupSource) laneTelegramGroup.set(task.id, groupSource);
@@ -9181,19 +9260,7 @@ async function startClaimedTurn(
   repeats.begin(task.id);
   // on disk before the engine hears a word, so from here on a crash
   // leaves this turn to be picked up when Bloks starts again
-  const replaced = cutOff.begin({
-    laneId: task.id,
-    botId: bot.id,
-    ...(roomId !== task.id ? { roomId } : {}),
-    requester,
-    ...(opts.byYou ? { byYou: true } : {}),
-    ...(opts.serviceMessages ? { serviceMessages: [...opts.serviceMessages] } : {}),
-    instanceId: selection.instanceId,
-    session: sessionRef(task.resumeCursors[selection.instanceId]),
-    startedAt: Date.now(),
-    ...(workflowTurns.has(task.id) ? { workflow: true } : {}),
-    ...(opts.carriedOn ? { carriedOn: true } : {}),
-  });
+  const replaced = opts.pickup ? null : cutOff.begin(inFlight);
   if (replaced?.waiting) retireCarryOn(replaced);
   telegramReturns.bind(task.id, opts.telegramMessages, Boolean(opts.carriedOn || opts.fallback || opts.retry));
   notesThisTurn.delete(task.id);
@@ -29595,23 +29662,33 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
     // ── picking up a turn cut off long ago ──
     // Offered with a Continue rather than done on its own when Bloks was
     // gone too long (recoverCutOff). Pressing it is the same pickup a
-    // restart makes, once: the record goes before the turn starts.
+    // restart makes, once: from here on nothing is waiting to be pressed.
     m = path.match(/^\/api\/threads\/([\w-]+)\/carry-on$/);
     if (m && method === "POST") {
       if (asAgent) return json(res, 403, { error: "picking up a cut-off turn is for the person, not an agent" });
+      // the notice pressed: a second press, or one on a notice used up
+      // already, does not take up a Continue offered since
+      const { noticeId } = (await readBody(req).catch(() => null)) ?? {};
       const turn = cutOff.get(m[1]);
-      if (!turn?.waiting) return json(res, 409, { error: "There is nothing left to pick up here." });
+      if (!turn?.waiting || (typeof noticeId === "string" && noticeId !== turn.waiting.noticeId)) {
+        return json(res, 409, { error: "There is nothing left to pick up here." });
+      }
       const agent = store.bot(turn.botId);
       if (agent?.tasks.find((t) => t.id === turn.laneId)?.busy) {
         return json(res, 409, { error: `${agent.name} is working. Try again when it is done.` });
       }
       // left offered: after the restart it is still here to press
       if (drain.on) return json(res, 503, { error: "Bloks is finishing what is running before it restarts. Continue this once it is back." });
-      cutOff.take(turn.laneId);
-      retireCarryOn(turn);
       // the person pressed it, so what it says is a reply to them; it
       // still runs for whoever asked for the turn it continues
-      carryOn({ ...turn, byYou: true }, "restart");
+      let picking: TurnInFlight;
+      try {
+        picking = cutOff.press(turn.laneId)!;
+      } catch (error) {
+        return json(res, 500, { error: error instanceof Error ? error.message : String(error) });
+      }
+      retireCarryOn(turn);
+      carryOn(picking, "restart");
       return json(res, 200, { ok: true });
     }
 
@@ -36881,8 +36958,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         // this exists for. Nothing is remembered to be resumed: the
         // transcript keeps what it did, and asking again after the hand
         // back is the person's decision.
+        // One still being picked up has no turn to interrupt yet.
+        for (const lane of bot.tasks) cutOff.stop(lane.id);
         for (const lane of bot.tasks.filter((t) => t.busy)) {
-          cutOff.stop(lane.id);
           if (cancelRecovery(bot, lane.id, "Stopped. It will not be asked again.")) continue;
           await registry
             .get(bot.modelSelection.instanceId)
