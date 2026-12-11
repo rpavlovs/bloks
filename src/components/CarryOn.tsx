@@ -17,7 +17,7 @@ export function CarryOn({ message }: { message: Message }) {
       className="ml-1.5 font-medium underline underline-offset-2 disabled:opacity-60"
       onClick={() => {
         setPressed(true);
-        api(`/api/threads/${carry.laneId}/carry-on`, { method: "POST" }).catch((e) => {
+        api(`/api/threads/${carry.laneId}/carry-on`, { method: "POST", body: JSON.stringify({ noticeId: message.id }) }).catch((e) => {
           setPressed(false);
           dispatch({ type: "error", message: e instanceof Error ? e.message : String(e) });
         });

@@ -14,6 +14,13 @@
 // last run ended in a clean quit or a crash. No shutdown hook is needed,
 // and none could be trusted to run.
 //
+// A turn being picked up stays on the list too, marked, until the turn
+// that goes on with it takes its place there. The engine hears nothing
+// before that, so a pickup Bloks stopped under in between is made by the
+// next start without repeating anything; from then on it may have started,
+// and the person is asked. Those two steps, and the person's Continue, are
+// written before anything acts on them, or do not happen (commit).
+//
 // The file is small and rewritten whole, through a temporary file and a
 // rename, so a crash mid-write leaves the old list rather than half of a
 // new one.
@@ -21,7 +28,7 @@ import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 import { MAX_QUEUED_RECOVERY_MS, MAX_SESSION_REF_CHARS, MAX_TITLE_CHARS, MAX_TURNS_IN_FLIGHT } from "./limits.ts";
-import { readSaved } from "./atomic-write.ts";
+import { readSaved, writeFileAtomic } from "./atomic-write.ts";
 import { MAX_SERVICE_QUEUE_ITEMS } from "./service-wakes.ts";
 
 export interface TurnInFlight {
@@ -42,7 +49,9 @@ export interface TurnInFlight {
    * cursor in bots.json; this is the record of which one that was. */
   instanceId?: string;
   session?: string;
-  /** The tool call running when it was last heard from, if one was. */
+  /** The tool call running when it was last heard from, if one was. A
+   * pickup that has made no call yet still has the one it was told to
+   * check. */
   tool?: string;
   startedAt: number;
   /** When this run of Bloks last knew the turn was alive. Refreshed while
@@ -57,10 +66,23 @@ export interface TurnInFlight {
   /** This turn was itself a continuation. Cut off again, it waits for the
    * person rather than looping through every restart. */
   carriedOn?: boolean;
-  /** Too long ago to pick up unattended: a notice with a Continue button
-   * is waiting for the person, in `threadId`. */
+  /** It is being picked up, and the turn that goes on with it has not
+   * begun, so its engine has heard nothing of it yet. */
+  picking?: boolean;
+  /** Not picked up unattended (recoveryFor), or turned away when it was:
+   * a notice with a Continue button is waiting for the person, in
+   * `threadId`. */
   waiting?: { noticeId: string; threadId: string; since: number };
+  /** Turned away for a reason the person is told (the wheel, an archive,
+   * a room's cap or rate), and decided before anybody was: it is never
+   * picked up again (it is stopped too). The notice that says so is
+   * `noticeId` in `threadId` and says `text`; one Bloks went before
+   * writing is written at the next start. `event`: a room's news. */
+  refused?: { noticeId: string; threadId: string; text: string; event?: boolean };
 }
+
+/** The most of a refusal's words kept to say it again. */
+const MAX_REFUSAL_CHARS = 1_000;
 
 function clean(value: unknown, max: number): string | undefined {
   return typeof value === "string" && value ? value.slice(0, max) : undefined;
@@ -76,6 +98,16 @@ function sanitize(raw: unknown): TurnInFlight | null {
   const waiting = r.waiting as Record<string, unknown> | undefined;
   const serviceMessages = r.serviceMessages;
   if (serviceMessages !== undefined && (!Array.isArray(serviceMessages) || serviceMessages.length === 0 || serviceMessages.length > MAX_SERVICE_QUEUE_ITEMS || !serviceMessages.every((id) => typeof id === "string" && /^[\w-]{1,64}$/.test(id)))) return null;
+  // A refusal names its own notice, in the turn's own place. One that
+  // cannot be read back as that is not picked up either: kept off the list.
+  let refused: TurnInFlight["refused"];
+  if (r.refused !== undefined) {
+    const told = r.refused as Record<string, unknown> | null;
+    const noticeId = typeof told?.noticeId === "string" && /^[\w-]{1,64}$/.test(told.noticeId) ? told.noticeId : undefined;
+    const text = clean(told?.text, MAX_REFUSAL_CHARS);
+    if (!noticeId || !text || told?.threadId !== (clean(r.roomId, 64) ?? laneId)) return null;
+    refused = { noticeId, threadId: told.threadId as string, text, ...(told.event === true ? { event: true } : {}) };
+  }
   return {
     laneId,
     botId,
@@ -91,9 +123,11 @@ function sanitize(raw: unknown): TurnInFlight | null {
     ...(r.stopped === true ? { stopped: true } : {}),
     ...(r.workflow === true ? { workflow: true } : {}),
     ...(r.carriedOn === true ? { carriedOn: true } : {}),
+    ...(r.picking === true ? { picking: true } : {}),
     ...(waiting && clean(waiting.noticeId, 64) && clean(waiting.threadId, 64) && typeof waiting.since === "number"
       ? { waiting: { noticeId: clean(waiting.noticeId, 64)!, threadId: clean(waiting.threadId, 64)!, since: waiting.since } }
       : {}),
+    ...(refused ? { refused } : {}),
   };
 }
 
@@ -110,6 +144,10 @@ export class TurnsInFlight {
    * turns as they go, and those endings are the stop itself, not the
    * turns finishing, so nothing is taken off the list after this. */
   private closing = false;
+  /** Pickups that came to nothing in this run while what ended them could
+   * not be written down (park): left on the list as they were, for the
+   * next start, and over here. */
+  private parked = new WeakSet<TurnInFlight>();
 
   constructor(file: string) {
     this.file = file;
@@ -118,6 +156,24 @@ export class TurnsInFlight {
       const turn = sanitize(raw);
       if (turn) this.turns.set(turn.laneId, turn);
     }
+  }
+
+  /** The list as `change` leaves it, written first and kept only once it
+   * is: for the steps a pickup takes, which nothing may act on unless the
+   * next start will know of them. Throws, with the list as it was, when it
+   * cannot be written, and on Bloks' way out, when nothing is. */
+  private commit(change: (turns: Map<string, TurnInFlight>) => void) {
+    if (this.closing) throw new Error("Bloks is stopping, so this was not picked up.");
+    const next = new Map(this.turns);
+    change(next);
+    try {
+      mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
+      writeFileAtomic(this.file, JSON.stringify([...next.values()]), 0o600, { inPlace: false });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      throw new Error(`Bloks could not save that this is being picked up, so it was not${typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? ` (${code})` : ""}.`);
+    }
+    this.turns = next;
   }
 
   private save() {
@@ -134,16 +190,31 @@ export class TurnsInFlight {
 
   /** A turn started. It replaces whatever the lane had, including a
    * Continue still waiting: the person has moved on, so the old step is
-   * not theirs to pick up any more. Returns that replaced one. */
-  begin(turn: Omit<TurnInFlight, "seenAt">, now = Date.now()): TurnInFlight | null {
+   * not theirs to pick up any more. Returns that replaced one.
+   *
+   * `pickup` is the pickup this turn goes on with (pickUp, press), whose
+   * place it takes. It keeps the step that one was told to check, until
+   * it reports one of its own, and it is written before anything else of
+   * it happens (commit): this throws when it cannot be, or when the
+   * pickup is not this one's to make any more (holds). */
+  begin(turn: Omit<TurnInFlight, "seenAt">, now = Date.now(), pickup?: { laneId: string }): TurnInFlight | null {
     const before = this.turns.get(turn.laneId) ?? null;
-    const next = sanitize({ ...turn, seenAt: now });
+    if (pickup && !this.holds(pickup)) throw new Error("It was stopped before it could pick up where it left off.");
+    const next = sanitize({ ...(pickup ? { tool: this.turns.get(pickup.laneId)!.tool } : {}), ...turn, seenAt: now });
     if (!next) return before;
-    this.turns.delete(next.laneId);
-    // the oldest go first, which in a full list is the stale ones
-    while (this.turns.size >= MAX_TURNS_IN_FLIGHT) this.turns.delete(this.turns.keys().next().value!);
-    this.turns.set(next.laneId, next);
-    this.save();
+    const place = (turns: Map<string, TurnInFlight>) => {
+      if (pickup) turns.delete(pickup.laneId);
+      turns.delete(next.laneId);
+      // the oldest go first, which in a full list is the stale ones
+      while (turns.size >= MAX_TURNS_IN_FLIGHT) turns.delete(turns.keys().next().value!);
+      turns.set(next.laneId, next);
+    };
+    if (pickup) {
+      this.commit(place);
+    } else {
+      place(this.turns);
+      this.save();
+    }
     return before;
   }
 
@@ -176,6 +247,16 @@ export class TurnsInFlight {
   stop(laneId: string) {
     const turn = this.turns.get(laneId);
     if (!turn || turn.stopped || turn.waiting) return;
+    if (turn.picking) {
+      // A pickup can still be pending on disk. Do not acknowledge Stop or
+      // the wheel while a later start could mistake it for runnable work.
+      // Keep the claim's identity after the write, so its pending work can
+      // still recognise and settle its own stop.
+      this.commit((turns) => turns.set(laneId, { ...turn, stopped: true }));
+      turn.stopped = true;
+      this.turns.set(laneId, turn);
+      return;
+    }
     turn.stopped = true;
     this.save();
   }
@@ -189,22 +270,108 @@ export class TurnsInFlight {
     this.save();
   }
 
-  /** Off the list, whatever it was, before anything acts on it. This is
-   * what makes a pickup happen once: a later start does not find it. */
-  take(laneId: string): TurnInFlight | null {
-    const turn = this.turns.get(laneId) ?? null;
+  /** Set out to pick it up, at startup. It stays here, marked, until
+   * the turn that goes on with it begins (begin), so Bloks stopping before
+   * then leaves it for the next start. Returns it as it now stands, which
+   * that turn names as its pickup. */
+  pickUp(laneId: string): TurnInFlight | null {
+    const turn = this.turns.get(laneId);
     if (!turn) return null;
-    this.turns.delete(laneId);
+    const { waiting: _waiting, ...left } = turn;
+    const next: TurnInFlight = { ...left, picking: true };
+    this.turns.set(laneId, next);
     this.save();
-    return turn;
+    return next;
   }
 
-  /** Left for the person, with the notice that offers to continue it. */
-  wait(laneId: string, waiting: { noticeId: string; threadId: string }, now = Date.now()) {
+  /** The person pressed the Continue it was waiting with: the same pickup,
+   * on their word, which is from now however long ago it was cut off. It
+   * is written before it is acted on (commit), and nothing else of it
+   * changes: who asked for it, its session, its step. Null when nothing
+   * waits to be pressed. */
+  press(laneId: string, now = Date.now()): TurnInFlight | null {
     const turn = this.turns.get(laneId);
-    if (!turn) return;
-    turn.waiting = { ...waiting, since: now };
+    if (!turn?.waiting) return null;
+    const { waiting: _waiting, ...left } = turn;
+    const next: TurnInFlight = { ...left, byYou: true, picking: true, seenAt: now };
+    this.commit((turns) => turns.set(laneId, next));
+    return next;
+  }
+
+  /** Whether `pickup` is still this claim: on the list as it was set out
+   * on, being picked up, and not parked. Stopped or not: a stop of it is
+   * still its own to settle (decide). */
+  owns(pickup: { laneId: string }): boolean {
+    const turn = this.turns.get(pickup.laneId);
+    return turn === pickup && Boolean(turn.picking) && !this.parked.has(turn);
+  }
+
+  /** Whether `pickup` is still the lane's to make: its own claim (owns),
+   * and nobody stopped it. */
+  holds(pickup: { laneId: string }): boolean {
+    return this.owns(pickup) && !this.turns.get(pickup.laneId)!.stopped;
+  }
+
+  /** The pickup came to nothing before its turn began, with nothing to
+   * say about it. Whatever began in the lane since is not it, and is left
+   * be. */
+  letGo(pickup: { laneId: string }) {
+    const turn = this.turns.get(pickup.laneId);
+    if (turn === pickup && turn.picking) this.end(pickup.laneId);
+  }
+
+  /** The pickup will not be made: stopped, turned away for a reason the
+   * person is told (`refused`), or its place is gone. Written down before
+   * anybody hears of it (commit), so no later start makes it. Returns the
+   * record as it now stands, to clear once it is said. Throws when it
+   * cannot be written, on Bloks' way out, and when the pickup is not this
+   * claim any more (owns). */
+  decide(pickup: { laneId: string }, refused?: TurnInFlight["refused"]): TurnInFlight {
+    if (!this.owns(pickup)) throw new Error(NOT_THIS_CLAIM);
+    const next = sanitize({ ...this.turns.get(pickup.laneId), stopped: true, ...(refused ? { refused } : {}) });
+    if (!next) throw new Error(NOT_THIS_CLAIM);
+    this.commit((turns) => turns.set(pickup.laneId, next));
+    return next;
+  }
+
+  /** Left for the person, with the notice `noticeId` that will offer to
+   * continue it: written down before that notice is (commit), so no start
+   * makes the turn while a Continue for it is showing. `turn` is the
+   * record as found at startup, or the pickup turned away. Throws as
+   * decide does, and for a turn somebody stopped. */
+  offer(turn: { laneId: string }, notice: { noticeId: string; threadId: string }, now = Date.now()): TurnInFlight {
+    const current = this.turns.get(turn.laneId);
+    if (current !== turn || current.stopped || this.parked.has(current)) throw new Error(NOT_THIS_CLAIM);
+    const { picking: _picking, ...left } = current;
+    const next = sanitize({ ...left, waiting: { ...notice, since: now } });
+    if (!next) throw new Error(NOT_THIS_CLAIM);
+    this.commit((turns) => turns.set(turn.laneId, next));
+    return next;
+  }
+
+  /** A settled record goes: exactly this one, never a newer one in its
+   * lane. Best effort, and not on Bloks' way out: one left behind is
+   * settled again by the next start. */
+  clear(turn: TurnInFlight) {
+    if (this.closing || this.turns.get(turn.laneId) !== turn) return;
+    this.turns.delete(turn.laneId);
     this.save();
+  }
+
+  /** Not to be picked up at all, Continue or not: its agent, lane or room
+   * is gone, or it was stopped. Best effort; the next start checks again. */
+  drop(laneId: string) {
+    if (this.closing || !this.turns.has(laneId)) return;
+    this.turns.delete(laneId);
+    this.save();
+  }
+
+  /** What ended this pickup could not be written down (decide, offer), so
+   * nothing was said and the list keeps it as it was, for the next start
+   * to make. Here it is over: not running, and not this claim any more. */
+  park(pickup: { laneId: string }) {
+    const turn = this.turns.get(pickup.laneId);
+    if (turn === pickup) this.parked.add(turn);
   }
 
   get(laneId: string): TurnInFlight | null {
@@ -219,7 +386,7 @@ export class TurnsInFlight {
   /** Turns running now, as far as this run of Bloks knows. What a drain
    * before a restart waits on (server/drain.ts). */
   running(): TurnInFlight[] {
-    return this.all().filter((turn) => !turn.waiting);
+    return this.all().filter((turn) => !turn.waiting && !turn.refused && !this.parked.has(turn));
   }
 
   /** Still alive, said every few minutes while anything runs, so a long
@@ -235,7 +402,15 @@ export class TurnsInFlight {
   close() {
     this.closing = true;
   }
+
+  /** Nothing is written down any more, so a pickup that began now would
+   * be made again by the next start, which finds it as it was. */
+  get closed(): boolean {
+    return this.closing;
+  }
 }
+
+const NOT_THIS_CLAIM = "It was not this pickup's to settle any more.";
 
 /** What a turn left on the list at startup gets: picked up now, offered
  * to the person with a Continue, or left alone. */
@@ -252,8 +427,10 @@ export function recoveryFor(
   // queued is: past the same window, the person decides.
   if (now - turn.seenAt > MAX_QUEUED_RECOVERY_MS || turn.seenAt > now) return "ask";
   // and a continuation cut off in its turn would otherwise go round every
-  // restart, if restarting is what keeps cutting it off
-  if (turn.carriedOn) return "ask";
+  // restart, if restarting is what keeps cutting it off. One whose turn
+  // had not begun (picking) is made again: its engine heard nothing of
+  // it. One already left to the person stays theirs.
+  if (turn.waiting || (turn.carriedOn && !turn.picking)) return "ask";
   return "continue";
 }
 
@@ -298,6 +475,23 @@ export function engineGoneNotice(name: string): string {
 /** The same, for one that waits for the person instead. */
 export function cutOffWaitingNotice(name: string): string {
   return `${name} was cut off when Bloks stopped, more than ${MAX_QUEUED_RECOVERY_MS / 3_600_000} hours ago, so it has not picked that up on its own.`;
+}
+
+/** The same, for one that was cut off again while being picked up. `step`
+ * is the call nobody saw finish, where only the owner reads this. */
+export function cutOffAgainNotice(name: string, step?: string): string {
+  return [
+    `${name} was cut off again when Bloks stopped, while picking up from the last time, so it has not picked up on its own.`,
+    step && `The step running when it stopped was: ${step}. Whether it finished is not known.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** The same, for a pickup turned away before it began. `why` is left out
+ * where other people read this. */
+export function notPickedUpNotice(name: string, why?: string): string {
+  return why ? `${name} could not pick up where it left off: ${why}` : `${name} could not pick up where it left off.`;
 }
 
 /** What the agent is told: carry on, the step that was running (whose

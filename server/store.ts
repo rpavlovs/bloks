@@ -1062,7 +1062,7 @@ export class Store {
 
   appendMessage(
     threadId: string,
-    message: Omit<Message, "id" | "at"> & { at?: number },
+    message: Omit<Message, "id" | "at"> & { id?: string; at?: number },
     { soon = false, durable = false }: { soon?: boolean; durable?: boolean } = {},
   ): Message {
     const full: Message = { id: newId(), at: Date.now(), ...message };
