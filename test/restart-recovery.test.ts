@@ -807,18 +807,32 @@ for (const when of ["pending", "waiting", "unshared"] as const) test(`a replaced
   assert.equal(fake.sent(PICKUP), 0);
 });
 
-test("a shared pickup whose room is unshared during preparation does not start", async (t) => {
+test("a shared pickup whose room is unshared during preparation does not start", { skip: process.platform === "win32" }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
-  const fake = await fakeProvider(t);
   let h!: Harness;
   t.after(async () => {
     await h?.stop();
     rmSync(home, { recursive: true, force: true, maxRetries: 5 });
   });
+  mkdirSync(join(home, ".bloks"), { recursive: true });
+  const cli = join(home, "claude.mjs");
+  const calls = join(home, "calls.jsonl");
+  writeFileSync(cli, `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("2.1.299 (Claude Code)"); process.exit(0); }
+if (args[0] === "auth") { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
+process.stdin.once("data", chunk => {
+  appendFileSync(${JSON.stringify(calls)}, String(chunk) + "\\n");
+  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "room-session", model: "claude-sonnet-5" }));
+  setTimeout(() => process.exit(0), 20_000);
+});\n`, { mode: 0o755 });
+  const configFile = join(home, ".bloks", "config.json");
+  writeFileSync(configFile, JSON.stringify({ instances: { claude: { driver: "claudeAgent", config: { cli } } } }));
   h = await startHarness({ HOME: home });
-  const bot = await agentOn(h, fake.port, "Ivy");
-  const other = await agentOn(h, fake.port, "Ari");
-  await h.fetch(`/api/bots/${bot.id}`, { method: "PATCH", body: JSON.stringify({ modelSelection: { instanceId: "grok", model: "small-model" } }) });
+  const { bot } = await h.json("/api/bots", { method: "POST", body: JSON.stringify({ name: "Ivy" }) });
+  const { bot: other } = await h.json("/api/bots", { method: "POST", body: JSON.stringify({ name: "Ari" }) });
+  await h.fetch(`/api/bots/${bot.id}`, { method: "PATCH", body: JSON.stringify({ modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } }) });
   const { blok } = await h.json("/api/bloks", { method: "POST", body: JSON.stringify({ name: "Launch", memberIds: [bot.id, other.id] }) });
   await h.stop();
   const roomsFile = join(home, ".bloks", "bloks.json");
@@ -827,29 +841,39 @@ test("a shared pickup whose room is unshared during preparation does not start",
   writeFileSync(roomsFile, JSON.stringify(rooms));
   h = await startHarness({ HOME: home });
   await h.fetch(`/api/bloks/${blok.id}/messages`, { method: "POST", body: JSON.stringify({ text: "@Ivy ORIGINAL-WORK" }) });
-  assert.ok(await waitFor(() => fake.sent("ORIGINAL-WORK") === 1), h.logs());
+  assert.ok(await waitFor(() => existsSync(calls) && readFileSync(calls, "utf8").includes("ORIGINAL-WORK")), h.logs());
   await h.crash();
   const original = inFlight(home).find((turn) => turn.botId === bot.id);
   assert.ok(original?.roomId === blok.id);
-  const file = join(home, ".bloks", `messages-${original.laneId}.json`);
-  const existing = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
-  const before = ["x".repeat(99_000), "two", "three", "four", "five", "six", "seven", "eight"].map((text, i) => ({
-    id: `room-history-${i}`, role: i % 2 ? "bot" : "user", kind: "text", text, at: Date.now() - 100 + i,
-  }));
-  writeFileSync(file, JSON.stringify([...before, ...existing]));
-  fake.state.folding = "hold";
-  h = await startHarness({ HOME: home });
-  assert.ok(await waitFor(() => fake.state.folds.length > 0), "the pickup did not wait in preparation");
+  // Shared room turns do not fold a lane transcript. Hold the real plan
+  // lookup they make when the owner's tools are enabled instead.
+  const changed = JSON.parse(readFileSync(roomsFile, "utf8"));
+  changed.find((r: any) => r.id === blok.id).sharing.ownerTools = { browser: true };
+  writeFileSync(roomsFile, JSON.stringify(changed));
+  const config = JSON.parse(readFileSync(configFile, "utf8"));
+  config.relay = { enabled: true, url: "http://127.0.0.1:9", agentToken: "fixture-relay" };
+  writeFileSync(configFile, JSON.stringify(config));
+  const hold = join(home, "hold-plan.mjs");
+  const reached = join(home, "plan-held");
+  const release = join(home, "plan-release");
+  const relay = new URL("../server/relay-link.ts", import.meta.url).href;
+  writeFileSync(hold, `import fs from "node:fs"; import { RelayLink } from ${JSON.stringify(relay)};
+RelayLink.prototype.planDetail = async function () {
+  fs.writeFileSync(${JSON.stringify(reached)}, "yes");
+  while (!fs.existsSync(${JSON.stringify(release)})) await new Promise(r => setTimeout(r, 25));
+  return { plan: "team", sharedRoom: true };
+};\n`);
+  h = await startHarness({ HOME: home, NODE_OPTIONS: `--import=${pathToFileURL(hold).href}` });
+  assert.ok(await waitFor(() => existsSync(reached)), "the pickup did not wait on the plan lookup");
+  assert.ok(inFlight(home).some((turn) => turn.laneId === original.laneId && turn.picking));
   assert.equal((await h.fetch(`/api/bloks/${blok.id}/share`, { method: "DELETE" })).status, 200);
-  fake.state.folding = "fail";
-  fake.state.folds.splice(0).forEach((release) => release());
+  writeFileSync(release, "yes");
   assert.ok(await waitFor(() => !inFlight(home).some((turn) => turn.laneId === original.laneId)), "the invalid pickup was not settled");
-  assert.equal(fake.sent(PICKUP), 0, "the old shared lane started after its room changed");
+  assert.ok(!readFileSync(calls, "utf8").includes(PICKUP), "the old shared lane started after its room changed");
   await h.crash();
-  fake.state.answerAtOnce = true;
   h = await startHarness({ HOME: home });
   await quiet();
-  assert.equal(fake.sent(PICKUP), 0);
+  assert.ok(!readFileSync(calls, "utf8").includes(PICKUP));
 });
 
 for (const failure of ["notice", "cleanup"] as const) test(`a room cap refusal survives a failed ${failure} write without replay`, { skip: process.platform === "win32" }, async (t) => {
@@ -1142,6 +1166,61 @@ test("a member's interrupted turn keeps its requester and exemption, and its Con
   assert.equal((await asMember()).body.messages.filter((m: any) => m.id === offered.id).length, 1);
   assert.equal((await h.fetch(`/api/bots/${bot.id}/messages?thread=${original.laneId}`)).status, 404);
   assert.equal(fake.sent(PICKUP), 1);
+});
+
+test("a team member's pickup keeps another member's queued words in their own turn", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  mkdirSync(join(home, ".bloks"), { recursive: true });
+  const licence = await teamPlan();
+  const fake = await fakeProvider(t);
+  writeFileSync(join(home, ".bloks", "config.json"), JSON.stringify({ remote: { enabled: true }, profile: { name: "Casey" }, ...licence.config }));
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    licence.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const start = async () => (h = await startHarness({ HOME: home, ...licence.env }));
+  await start();
+  const bot = await agentOn(h, fake.port, "Ivy");
+  const joinAs = async (name: string) => {
+    const made = await h.json("/api/workspace/invites", { method: "POST", body: JSON.stringify({ role: "member", name }) });
+    assert.ok(made.invite, JSON.stringify(made));
+    const client = new JoinClient(() => "http://127.0.0.1:9");
+    const found = await client.lookup(`${made.invite.link}~${new URL(h.url).host}`) as any;
+    assert.ok(found.ok);
+    assert.equal((await client.claim(found.session, { name }) as any).status, "waiting");
+    assert.equal((await h.fetch(`/api/workspace/requests/${made.invite.id}/approve`, { method: "POST" })).status, 200);
+    return (await client.status(found.session) as any).credentials as { deviceToken: string; personId: string };
+  };
+  const sam = await joinAs("Sam");
+  const ana = await joinAs("Ana");
+  const path = `/api/member/agents/${bot.id}/team/messages`;
+  const as = (who: typeof sam, method = "GET", body?: unknown) => h.fetchRemote(path, { method, token: who.deviceToken, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  assert.equal((await as(sam, "POST", { text: "SAM-ORIGINAL" })).status, 202);
+  assert.ok(await waitFor(() => fake.sent("SAM-ORIGINAL") === 1), h.logs());
+  assert.equal((await as(ana, "POST", { text: "ANA-WAITS" })).status, 202);
+  assert.ok(await waitFor(async () => (await as(ana)).body.messages.some((m: any) => m.text === "ANA-WAITS" && m.queued)));
+  const original = inFlight(home).find((turn) => turn.botId === bot.id);
+  assert.equal(original.requester, sam.personId);
+  await h.crash();
+  const turns = inFlight(home);
+  turns.find((turn) => turn.botId === bot.id).tool = "PRIVATE-STEP-FIXTURE";
+  writeFileSync(inFlightFile(home), JSON.stringify(turns));
+  await start();
+  assert.ok(await waitFor(() => fake.sent(PICKUP) === 1), h.logs());
+  const pickup = fake.state.calls.find((call) => call.includes(PICKUP))!;
+  assert.ok(!pickup.includes("ANA-WAITS"), "another member's words entered Sam's pickup");
+  assert.equal(inFlight(home).find((turn) => turn.botId === bot.id).requester, sam.personId);
+  const memberView = (await as(ana)).body.messages as any[];
+  assert.ok(memberView.filter((m) => m.kind === "notice").every((m) => !String(m.text).includes("PRIVATE-STEP-FIXTURE")));
+  fake.state.held.splice(0).forEach((release) => release());
+  assert.ok(await waitFor(() => fake.sent("ANA-WAITS") === 1), "Ana's words did not get their own turn");
+  assert.equal(inFlight(home).find((turn) => turn.botId === bot.id).requester, ana.personId);
+  fake.state.answerAtOnce = true;
+  fake.state.held.splice(0).forEach((release) => release());
+  await idle(h, bot);
+  assert.equal(fake.sent("ANA-WAITS"), 1);
 });
 
 for (const fault of ["none", "decision", "notice", "cleanup"] as const) test(`a room rate refusal settles safely across restart (${fault})`, { skip: process.platform === "win32" }, async (t) => {
