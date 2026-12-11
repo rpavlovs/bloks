@@ -9,11 +9,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { spendMonth } from "../server/bloks.ts";
+import { JoinClient } from "../server/join-client.ts";
 import { startHarness, type Harness } from "./helpers/server.ts";
+import { teamPlan } from "./helpers/team-plan.ts";
 import { agentOn, fakeProvider, idle, inFlight, messagesOf, PICKUP, waitFor } from "./helpers/turns.ts";
 
 test("a turn cut off by a crash is picked up once, in its own lane, with what was queued behind it", async (t) => {
@@ -750,6 +754,104 @@ test("a closed conversation cannot continue in a sibling lane, before or after r
   assert.deepEqual(await messagesOf(h, bot), siblingBefore, "the pickup changed a sibling conversation");
 });
 
+for (const when of ["pending", "waiting", "unshared"] as const) test(`a replaced shared-room lane cannot receive its old pickup (${when})`, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  const fake = await fakeProvider(t);
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  h = await startHarness({ HOME: home });
+  const bot = await agentOn(h, fake.port, "Ivy");
+  const other = await agentOn(h, fake.port, "Ari");
+  const { bot: withLane } = await h.json(`/api/bots/${bot.id}/tasks`, { method: "POST", body: JSON.stringify({ title: "Replacement" }) });
+  const sibling = { id: bot.id, threadId: withLane.tasks.find((lane: any) => lane.title === "Replacement").id as string };
+  const before = await messagesOf(h, sibling);
+  const { blok } = await h.json("/api/bloks", { method: "POST", body: JSON.stringify({ name: "Launch", memberIds: [bot.id, other.id] }) });
+  await h.stop();
+  const roomsFile = join(home, ".bloks", "bloks.json");
+  const rooms = JSON.parse(readFileSync(roomsFile, "utf8"));
+  rooms.find((r: any) => r.id === blok.id).sharing = { since: 0, history: "all", tools: "conversation", spendCap: 10, collaboratorsInvite: false, activityDetail: false };
+  writeFileSync(roomsFile, JSON.stringify(rooms));
+  h = await startHarness({ HOME: home });
+  await h.fetch(`/api/bloks/${blok.id}/messages`, { method: "POST", body: JSON.stringify({ text: "@Ivy ORIGINAL-WORK" }) });
+  assert.ok(await waitFor(() => fake.sent("ORIGINAL-WORK") === 1), h.logs());
+  await h.crash();
+  const original = inFlight(home).find((turn) => turn.botId === bot.id);
+  assert.ok(original && original.roomId === blok.id && original.laneId !== sibling.threadId);
+  let offered: any;
+  if (when === "waiting") {
+    awayOvernight(home);
+    h = await startHarness({ HOME: home });
+    offered = await waitFor(async () => (await h.json(`/api/bloks/${blok.id}/messages?limit=500`)).messages.find((m: any) => m.carryOn && !m.carryOn.done));
+    assert.ok(offered);
+    await h.crash();
+  }
+  // The room now names another lane for this agent, without deleting the
+  // old lane. It must not inherit the old lane's session or choice.
+  const changed = JSON.parse(readFileSync(roomsFile, "utf8"));
+  if (when === "unshared") delete changed.find((r: any) => r.id === blok.id).sharing;
+  else changed.find((r: any) => r.id === blok.id).lanes[bot.id] = sibling.threadId;
+  writeFileSync(roomsFile, JSON.stringify(changed));
+  fake.state.answerAtOnce = true;
+  h = await startHarness({ HOME: home });
+  if (offered) assert.equal((await h.fetch(`/api/threads/${original.laneId}/carry-on`, { method: "POST", body: JSON.stringify({ noticeId: offered.id }) })).status, 409);
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 0);
+  assert.deepEqual(await messagesOf(h, sibling), before);
+  assert.deepEqual(inFlight(home), []);
+  await h.crash();
+  h = await startHarness({ HOME: home });
+  if (offered) assert.equal((await h.fetch(`/api/threads/${original.laneId}/carry-on`, { method: "POST", body: JSON.stringify({ noticeId: offered.id }) })).status, 409);
+  assert.equal(fake.sent(PICKUP), 0);
+});
+
+test("a shared pickup whose room is unshared during preparation does not start", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  const fake = await fakeProvider(t);
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  h = await startHarness({ HOME: home });
+  const bot = await agentOn(h, fake.port, "Ivy");
+  const other = await agentOn(h, fake.port, "Ari");
+  await h.fetch(`/api/bots/${bot.id}`, { method: "PATCH", body: JSON.stringify({ modelSelection: { instanceId: "grok", model: "small-model" } }) });
+  const { blok } = await h.json("/api/bloks", { method: "POST", body: JSON.stringify({ name: "Launch", memberIds: [bot.id, other.id] }) });
+  await h.stop();
+  const roomsFile = join(home, ".bloks", "bloks.json");
+  const rooms = JSON.parse(readFileSync(roomsFile, "utf8"));
+  rooms.find((r: any) => r.id === blok.id).sharing = { since: 0, history: "all", tools: "conversation", spendCap: 10, collaboratorsInvite: false, activityDetail: false };
+  writeFileSync(roomsFile, JSON.stringify(rooms));
+  h = await startHarness({ HOME: home });
+  await h.fetch(`/api/bloks/${blok.id}/messages`, { method: "POST", body: JSON.stringify({ text: "@Ivy ORIGINAL-WORK" }) });
+  assert.ok(await waitFor(() => fake.sent("ORIGINAL-WORK") === 1), h.logs());
+  await h.crash();
+  const original = inFlight(home).find((turn) => turn.botId === bot.id);
+  assert.ok(original?.roomId === blok.id);
+  const file = join(home, ".bloks", `messages-${original.laneId}.json`);
+  const existing = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
+  const before = ["x".repeat(99_000), "two", "three", "four", "five", "six", "seven", "eight"].map((text, i) => ({
+    id: `room-history-${i}`, role: i % 2 ? "bot" : "user", kind: "text", text, at: Date.now() - 100 + i,
+  }));
+  writeFileSync(file, JSON.stringify([...before, ...existing]));
+  fake.state.folding = "hold";
+  h = await startHarness({ HOME: home });
+  assert.ok(await waitFor(() => fake.state.folds.length > 0), "the pickup did not wait in preparation");
+  assert.equal((await h.fetch(`/api/bloks/${blok.id}/share`, { method: "DELETE" })).status, 200);
+  fake.state.folding = "fail";
+  fake.state.folds.splice(0).forEach((release) => release());
+  assert.ok(await waitFor(() => !inFlight(home).some((turn) => turn.laneId === original.laneId)), "the invalid pickup was not settled");
+  assert.equal(fake.sent(PICKUP), 0, "the old shared lane started after its room changed");
+  await h.crash();
+  fake.state.answerAtOnce = true;
+  h = await startHarness({ HOME: home });
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 0);
+});
+
 for (const failure of ["notice", "cleanup"] as const) test(`a room cap refusal survives a failed ${failure} write without replay`, { skip: process.platform === "win32" }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
   const fake = await fakeProvider(t);
@@ -838,7 +940,211 @@ syncBuiltinESMExports();\n`);
   assert.deepEqual(inFlight(home), []);
 });
 
-test("a room rate refusal ends a pressed pickup even after the brake clears on restart", async (t) => {
+test("a terminal room refusal is fenced before the phone callback and is never sent twice", { skip: process.platform === "win32" }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  const fake = await fakeProvider(t);
+  const calls: Array<{ text: string; journal: any[] }> = [];
+  const telegram = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => raw += chunk);
+    req.on("end", () => {
+      const body = JSON.parse(raw || "{}");
+      const method = req.url?.split("/").pop();
+      res.setHeader("content-type", "application/json");
+      const reply = (result: unknown) => res.end(JSON.stringify({ ok: true, result }));
+      if (method === "getUpdates") return void setTimeout(() => reply([]), 50);
+      if (method === "getMe") return reply({ id: 12345, is_bot: true, username: "PlanningBot" });
+      if (method === "sendMessage") {
+        calls.push({ text: String(body.text ?? ""), journal: inFlight(home) });
+        return reply({ message_id: calls.length });
+      }
+      reply(true);
+    });
+  });
+  await new Promise<void>((resolve) => telegram.listen(0, "127.0.0.1", resolve));
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    telegram.closeAllConnections();
+    telegram.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  h = await startHarness({ HOME: home });
+  const bot = await agentOn(h, fake.port, "Ivy");
+  const other = await agentOn(h, fake.port, "Ari");
+  const { blok } = await h.json("/api/bloks", { method: "POST", body: JSON.stringify({ name: "Launch", memberIds: [bot.id, other.id] }) });
+  await h.stop();
+  const roomsFile = join(home, ".bloks", "bloks.json");
+  const rooms = JSON.parse(readFileSync(roomsFile, "utf8"));
+  rooms.find((r: any) => r.id === blok.id).sharing = { since: 0, history: "all", tools: "conversation", spendCap: 10, collaboratorsInvite: false, activityDetail: false };
+  writeFileSync(roomsFile, JSON.stringify(rooms));
+  h = await startHarness({ HOME: home });
+  await h.fetch(`/api/bloks/${blok.id}/messages`, { method: "POST", body: JSON.stringify({ text: "@Ivy ORIGINAL-WORK" }) });
+  assert.ok(await waitFor(() => fake.sent("ORIGINAL-WORK") === 1), h.logs());
+  await h.crash();
+  const pending = inFlight(home).find((turn) => turn.botId === bot.id);
+  assert.ok(pending?.roomId === blok.id);
+  const capped = JSON.parse(readFileSync(roomsFile, "utf8"));
+  capped.find((r: any) => r.id === blok.id).sharing.spend = { month: spendMonth(), total: 10, byPerson: { owner: 10 } };
+  writeFileSync(roomsFile, JSON.stringify(capped));
+  // A retained bound return, as a queued phone request has after its
+  // consuming turn began. All ids and the Telegram token are synthetic.
+  const configFile = join(home, ".bloks", "config.json");
+  const config = JSON.parse(readFileSync(configFile, "utf8"));
+  config.telegram = { version: 2, bots: { [bot.id]: { token: "12345:TEST_ONLY_TOKEN", enabled: true, generation: "fixture-generation", ownerUserId: 10101, ownerChatId: 10101, chatIds: [10101], offset: 0, people: {} } } };
+  writeFileSync(configFile, JSON.stringify(config));
+  const laneFile = join(home, ".bloks", `messages-${pending.laneId}.json`);
+  const lane = existsSync(laneFile) ? JSON.parse(readFileSync(laneFile, "utf8")) : [];
+  lane.push({ id: "phone-fixture", at: Date.now(), role: "user", kind: "text", text: "A queued phone request", telegramReply: { chatId: 10101, botId: bot.id, generation: "fixture-generation", state: "bound" } });
+  writeFileSync(laneFile, JSON.stringify(lane));
+  const fault = join(home, "phone-fault.mjs");
+  const hit = join(home, "phone-fault-hit");
+  writeFileSync(fault, `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+const real = fs.renameSync; let count = 0; const failAt = Number(process.env.QA100_FAIL_RENAME);
+fs.renameSync = (from, to) => {
+  if (String(to).endsWith("turns-in-flight.json") && ++count >= failAt) {
+    fs.writeFileSync(${JSON.stringify(hit)}, "hit"); throw Object.assign(new Error("synthetic failure"), { code: "EIO" });
+  }
+  return real(from, to);
+}; syncBuiltinESMExports();\n`);
+  const telegramFetch = new URL("./helpers/telegram-fetch.mjs", import.meta.url).href;
+  const stub = `http://127.0.0.1:${(telegram.address() as { port: number }).port}`;
+  const env = { HOME: home, BLOKS_TEST_TELEGRAM_URL: stub, NODE_OPTIONS: `--import=${telegramFetch} --import=${pathToFileURL(fault).href}` };
+  const failureCalls = () => calls.filter((call) => call.text.startsWith("Could not answer:"));
+  h = await startHarness({ ...env, QA100_FAIL_RENAME: "2" });
+  assert.ok(await waitFor(() => existsSync(hit)), "the first decision write did not fail");
+  assert.ok(await waitFor(() => h.logs().includes("a pickup that did not begin was left for the next start")));
+  await quiet();
+  assert.equal(failureCalls().length, 0, "the phone was told a refusal that was not fenced");
+  await h.crash();
+  rmSync(hit, { force: true });
+
+  // Let the terminal decision and notice reach disk, then fail cleanup.
+  h = await startHarness({ ...env, QA100_FAIL_RENAME: "3" });
+  assert.ok(await waitFor(() => failureCalls().length === 1), "the bound phone return did not receive the refusal");
+  const sent = failureCalls()[0];
+  assert.ok(sent.journal.some((turn) => turn.laneId === pending.laneId && turn.refused), "the phone callback ran before the decision was durable");
+  assert.ok(await waitFor(() => JSON.parse(readFileSync(laneFile, "utf8")).find((m: any) => m.id === "phone-fixture")?.telegramReply?.state === "sent"), "the phone receipt was not recorded");
+  assert.ok(await waitFor(() => existsSync(hit)), "the cleanup failure was not reached");
+  const refused = inFlight(home).find((turn) => turn.laneId === pending.laneId).refused;
+  await h.crash();
+  const roomFile = join(home, ".bloks", `messages-${blok.id}.json`);
+  const roomMessages = JSON.parse(readFileSync(roomFile, "utf8"));
+  writeFileSync(roomFile, JSON.stringify(roomMessages.filter((m: any) => m.id !== refused.noticeId)));
+  const clear = JSON.parse(readFileSync(roomsFile, "utf8"));
+  clear.find((r: any) => r.id === blok.id).sharing.spend.total = 0;
+  writeFileSync(roomsFile, JSON.stringify(clear));
+  fake.state.answerAtOnce = true;
+  h = await startHarness({ HOME: home, BLOKS_TEST_TELEGRAM_URL: stub, NODE_OPTIONS: `--import=${telegramFetch}` });
+  const messages = async () => (await h.json(`/api/bloks/${blok.id}/messages?limit=500`)).messages as any[];
+  assert.ok(await waitFor(async () => (await messages()).some((m) => m.id === refused.noticeId)), "the missing local refusal was not restored");
+  await quiet();
+  assert.equal(failureCalls().length, 1, "recovering the missing notice sent the phone refusal twice");
+  assert.equal(fake.sent(PICKUP), 0, "the refused work ran after the cap was cleared");
+});
+
+test("an interrupted turn can finish on its original engine after its spending limit, while fresh work is refused", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  const fake = await fakeProvider(t);
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  h = await startHarness({ HOME: home });
+  const bot = await agentOn(h, fake.port, "Ivy");
+  const other = await agentOn(h, fake.port, "Ari");
+  assert.equal((await h.fetch("/api/spend-limits/grok", { method: "PUT", body: JSON.stringify({ usd: 1 }) })).status, 200);
+  await h.fetch(`/api/bots/${bot.id}/messages`, { method: "POST", body: JSON.stringify({ text: "ORIGINAL-WORK" }) });
+  assert.ok(await waitFor(() => fake.sent("ORIGINAL-WORK") === 1));
+  await h.crash();
+  const date = new Date();
+  const day = `${spendMonth(date)}-${String(date.getDate()).padStart(2, "0")}`;
+  // A retained, priced fixture bucket crosses the limit while the work
+  // is interrupted. There is no alternate provider configured.
+  writeFileSync(join(home, ".bloks", "usage.json"), JSON.stringify([{ date: day, botId: bot.id, provider: "grok", turns: 1, input: 100, output: 20, cost: 1.5, costKnown: true }]));
+  fake.state.answerAtOnce = true;
+  h = await startHarness({ HOME: home });
+  const row = (await h.json("/api/spend-limits")).limits.find((limit: any) => limit.instanceId === "grok");
+  assert.equal(row.reached, true, "the fixture did not actually reach the engine limit");
+  assert.ok(await waitFor(() => fake.sent(PICKUP) === 1), "the interrupted work did not retain its exemption");
+  await idle(h, bot);
+  const fresh = await h.fetch(`/api/bots/${other.id}/messages`, { method: "POST", body: JSON.stringify({ text: "NEW-WORK" }) });
+  assert.equal(fresh.status, 409);
+  assert.match((await fresh.json()).error, /spending limit/);
+  assert.equal(fake.sent("NEW-WORK"), 0, "the control was admitted despite the same limit");
+  await h.crash();
+  h = await startHarness({ HOME: home });
+  await quiet();
+  assert.equal(fake.sent(PICKUP), 1);
+});
+
+test("a member's interrupted turn keeps its requester and exemption, and its Continue does not expose the step", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
+  mkdirSync(join(home, ".bloks"), { recursive: true });
+  const licence = await teamPlan();
+  const fake = await fakeProvider(t);
+  writeFileSync(join(home, ".bloks", "config.json"), JSON.stringify({ remote: { enabled: true }, profile: { name: "Casey" }, ...licence.config }));
+  let h!: Harness;
+  t.after(async () => {
+    await h?.stop();
+    licence.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const start = async () => (h = await startHarness({ HOME: home, ...licence.env }));
+  await start();
+  const bot = await agentOn(h, fake.port, "Ivy");
+  const made = await h.json("/api/workspace/invites", { method: "POST", body: JSON.stringify({ role: "member", name: "Sam" }) });
+  assert.ok(made.invite, JSON.stringify(made));
+  const client = new JoinClient(() => "http://127.0.0.1:9");
+  const found = await client.lookup(`${made.invite.link}~${new URL(h.url).host}`) as any;
+  assert.ok(found.ok);
+  assert.equal((await client.claim(found.session, { name: "Sam" }) as any).status, "waiting");
+  assert.equal((await h.fetch(`/api/workspace/requests/${made.invite.id}/approve`, { method: "POST" })).status, 200);
+  const joined = await client.status(found.session) as any;
+  assert.equal(joined.status, "approved");
+  const member = joined.credentials as { deviceToken: string; personId: string };
+  const path = `/api/member/agents/${bot.id}/private/messages`;
+  const asMember = (method = "GET", body?: unknown) => h.fetchRemote(path, { method, token: member.deviceToken, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  assert.equal((await asMember("POST", { text: "MEMBER-ORIGINAL" })).status, 202);
+  assert.ok(await waitFor(() => fake.sent("MEMBER-ORIGINAL") === 1), h.logs());
+  const original = inFlight(home).find((turn) => turn.botId === bot.id);
+  assert.equal(original.requester, member.personId);
+  assert.equal((await h.fetch(`/api/workspace/members/${member.personId}`, { method: "PATCH", body: JSON.stringify({ limits: { monthlyUsd: 0 } }) })).status, 200);
+  await h.crash();
+  const turns = inFlight(home);
+  turns.find((turn) => turn.botId === bot.id).tool = "PRIVATE-STEP-FIXTURE";
+  writeFileSync(inFlightFile(home), JSON.stringify(turns));
+  await start();
+  assert.ok(await waitFor(() => fake.sent(PICKUP) === 1), "the member's interrupted work did not retain its exemption");
+  const continued = inFlight(home).find((turn) => turn.botId === bot.id);
+  assert.equal(continued.requester, member.personId);
+  assert.equal(continued.laneId, original.laneId);
+  const fresh = await asMember("POST", { text: "MEMBER-NEW" });
+  assert.equal(fresh.status, 402);
+  assert.match(fresh.body.error, /monthly limit/);
+  assert.equal(fake.sent("MEMBER-NEW"), 0);
+  // A second interruption asks in the member's lane without naming the
+  // owner's private tool detail. The original requester remains recorded.
+  await h.crash();
+  await start();
+  const offered = await waitFor(async () => (await asMember()).body.messages.find((m: any) => /was cut off again when Bloks stopped/.test(m.text ?? "")));
+  assert.ok(offered);
+  assert.ok(!String(offered.text).includes("PRIVATE-STEP-FIXTURE"));
+  assert.equal(offered.carryOn, undefined, "the existing member view does not expose the owner's Continue control");
+  assert.equal((await h.fetch(`/api/bots/${bot.id}/messages?thread=${original.laneId}`)).status, 404, "the owner's ordinary view unexpectedly exposes the private lane");
+  assert.equal(inFlight(home).find((turn) => turn.botId === bot.id).requester, member.personId);
+  const waiting = inFlight(home).find((turn) => turn.botId === bot.id).waiting;
+  assert.ok(waiting);
+  await h.crash();
+  await start();
+  assert.equal(inFlight(home).find((turn) => turn.botId === bot.id).waiting.noticeId, waiting.noticeId);
+  assert.equal((await asMember()).body.messages.filter((m: any) => m.id === offered.id).length, 1);
+  assert.equal((await h.fetch(`/api/bots/${bot.id}/messages?thread=${original.laneId}`)).status, 404);
+  assert.equal(fake.sent(PICKUP), 1);
+});
+
+for (const fault of ["none", "decision", "notice", "cleanup"] as const) test(`a room rate refusal settles safely across restart (${fault})`, { skip: process.platform === "win32" }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "bloks-cutoff-"));
   const fake = await fakeProvider(t);
   let h!: Harness;
@@ -861,7 +1167,24 @@ test("a room rate refusal ends a pressed pickup even after the brake clears on r
   await h.crash();
   awayOvernight(home);
   fake.state.answerAtOnce = true;
-  h = await startHarness({ HOME: home });
+  const preload = join(home, "rate-fault.mjs");
+  const armed = join(home, "rate-fault-armed");
+  const hit = join(home, "rate-fault-hit");
+  writeFileSync(preload, `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+const real = fs.renameSync; let count = 0;
+fs.renameSync = (from, to) => {
+  if (fs.existsSync(${JSON.stringify(armed)})) {
+    const list = String(to).endsWith("turns-in-flight.json");
+    if (list) count++;
+    const failAt = ${fault === "decision" ? 2 : fault === "cleanup" ? 3 : 999};
+    if ((list && count >= failAt) || (${fault === "notice"} && count >= 2 && String(to).endsWith(${JSON.stringify(`messages-${blok.id}.json`)}))) {
+      fs.writeFileSync(${JSON.stringify(hit)}, "hit"); throw Object.assign(new Error("synthetic failure"), { code: "EIO" });
+    }
+  }
+  return real(from, to);
+};
+syncBuiltinESMExports();\n`);
+  h = await startHarness({ HOME: home, NODE_OPTIONS: `--import=${preload}` });
   const readRoom = async () => (await h.json(`/api/bloks/${blok.id}/messages?limit=500`)).messages as any[];
   const offered = await waitFor(async () => (await readRoom()).find((m) => m.carryOn && !m.carryOn.done));
   assert.ok(offered, h.logs());
@@ -873,13 +1196,29 @@ test("a room rate refusal ends a pressed pickup even after the brake clears on r
     assert.ok(await idle(h, other));
   }
   const route = `/api/threads/${offered.carryOn.laneId}/carry-on`;
+  if (fault !== "none") writeFileSync(armed, "yes");
   assert.equal((await h.fetch(route, { method: "POST", body: JSON.stringify({ noticeId: offered.id }) })).status, 200);
-  assert.ok(await waitFor(async () => (await readRoom()).find((m) => /taking a breath\. Try again in a minute/.test(m.text ?? ""))), h.logs());
+  if (fault !== "none") assert.ok(await waitFor(() => existsSync(hit)), `the ${fault} fault was not reached`);
+  if (fault === "decision") {
+    assert.ok(await waitFor(() => h.logs().includes("a pickup that did not begin was left for the next start")), h.logs());
+    assert.ok(!(await readRoom()).some((m) => /taking a breath\. Try again in a minute/.test(m.text ?? "")), "a refusal was shown before its decision was saved");
+  } else if (fault === "notice") {
+    assert.ok(inFlight(home).some((turn) => turn.refused), "the refusal was not fenced before the failed notice");
+  } else {
+    assert.ok(await waitFor(async () => (await readRoom()).find((m) => /taking a breath\. Try again in a minute/.test(m.text ?? ""))), h.logs());
+  }
   assert.equal(fake.sent(PICKUP), 0);
   await h.crash();
+  rmSync(armed, { force: true });
   h = await startHarness({ HOME: home });
+  if (fault === "decision") {
+    assert.ok(await waitFor(() => fake.sent(PICKUP) === 1), "the unsurfaced pickup did not remain recoverable");
+    await idle(h, bot);
+  } else if (fault === "notice") {
+    assert.ok(await waitFor(async () => (await readRoom()).find((m) => /taking a breath\. Try again in a minute/.test(m.text ?? ""))), "the missing refusal was not restored");
+  }
   await quiet();
-  assert.equal(fake.sent(PICKUP), 0, "the refused pickup ran when the in-memory brake cleared");
+  assert.equal(fake.sent(PICKUP), fault === "decision" ? 1 : 0, "a settled refusal ran when the in-memory brake cleared");
   assert.equal((await h.fetch(route, { method: "POST", body: JSON.stringify({ noticeId: offered.id }) })).status, 409);
   assert.deepEqual(inFlight(home), []);
 });

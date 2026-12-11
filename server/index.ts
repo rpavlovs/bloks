@@ -7437,7 +7437,8 @@ function placeStands(turn: Pick<TurnInFlight, "botId" | "laneId" | "roomId">): b
   if (!agent || agent.archivedAt || !agent.tasks.some((t) => t.id === turn.laneId)) return false;
   if (!turn.roomId) return true;
   const room = bloks.get(turn.roomId);
-  return Boolean(room && room.memberIds.includes(agent.id) && (!room.sharing || room.lanes?.[agent.id] === turn.laneId));
+  return Boolean(room && room.memberIds.includes(agent.id) &&
+    (room.sharing ? room.lanes?.[agent.id] === turn.laneId : room.lanes?.[agent.id] !== turn.laneId));
 }
 
 /** A Continue offered for a turn that will not be picked up after all:
@@ -8285,9 +8286,10 @@ function assertServiceTurn(botId: string, taskId: string | undefined, ids: reado
  * make any more, stopped or replaced. On Bloks' way out nothing is written
  * down, so a pickup that began would be made again by the next start, and
  * this one waits here for the end instead, which is seconds away. */
-async function pickupGoesOn(pickup: { laneId: string }) {
+async function pickupGoesOn(pickup: Pick<TurnInFlight, "botId" | "laneId" | "roomId">) {
   if (cutOff.closed) await new Promise<never>(() => {});
   if (!cutOff.holds(pickup)) throw new Error("It was stopped before it could pick up where it left off.");
+  if (!placeStands(pickup)) throw Object.assign(new Error("The conversation this was cut off in is gone, so it was not picked up."), { status: 409, gone: true });
 }
 
 /** Starts a turn (startClaimedTurn). A start that gives up before
@@ -8393,7 +8395,7 @@ async function startClaimedTurn(
     /** And this is the record of it, picked up after a restart: the turn
      * takes its place on disk (cutOff.begin), and goes no further once it
      * is not this one's to make (pickupGoesOn). */
-    pickup?: { laneId: string };
+    pickup?: Pick<TurnInFlight, "botId" | "laneId" | "roomId">;
     /** This turn asks again what the lane's last turn was asked, after
      * the conversation was folded to fit, or after it failed. */
     retry?: boolean;
