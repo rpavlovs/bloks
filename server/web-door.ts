@@ -91,11 +91,26 @@ export type WebCaller =
   | { kind: "member"; personId: string; session: signIns.WebSession };
 
 const callers = new WeakMap<IncomingMessage, WebCaller>();
+/** The door's own lookup of who a request's session is now. */
+let callerNow: ((req: IncomingMessage) => WebCaller | null) | null = null;
 
 /** Who a request through the web door is, for the server's own checks;
  * null for every request that did not come through it signed in. */
 export function webCallerFor(req: IncomingMessage): WebCaller | null {
   return callers.get(req) ?? null;
+}
+
+/** Whether the session a request came with still stands for the same
+ * caller, looked up again from its cookie: signing out, a session running
+ * out or the owner's identity changing since it arrived says no. For a
+ * route that acts some time after it was asked; false for a request that
+ * did not come through the door. */
+export function webCallerStill(req: IncomingMessage): boolean {
+  const was = callers.get(req);
+  const now = was && callerNow ? callerNow(req) : null;
+  if (!was || !now || now.kind !== was.kind) return false;
+  const a = was.session, b = now.session;
+  return a.hash === b.hash && a.issuer === b.issuer && a.subject === b.subject && a.personId === b.personId && a.createdAt === b.createdAt;
 }
 
 /** The caller as the server's device checks take one: a browser, the
@@ -252,6 +267,11 @@ export function startWebDoor(settings: WebDoorSettings, deps: WebDoorDeps): { se
     if (linked?.personId !== session.personId) return null;
     return { kind: "member", personId: session.personId, session };
   }
+
+  callerNow = (req) => {
+    const session = sessionOf(req);
+    return session ? callerOf(session) : null;
+  };
 
   function describe(caller: WebCaller | null) {
     if (!caller) return null;

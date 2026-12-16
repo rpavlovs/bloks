@@ -26,6 +26,7 @@ import {
 import { join } from "node:path";
 
 import { DATA_DIR, SKILLS_DIR } from "./config.ts";
+import { keysFileSupported } from "./keys-file.ts";
 import { closeHeld, openInside, readHeld } from "./open-inside.ts";
 import { SkillHistory, sameText, type Author, type Revision } from "./skill-history.ts";
 import { removeSupportingFiles } from "./skill-files.ts";
@@ -233,6 +234,15 @@ function nameFrom(body: string, fallback: string): string {
   const heading = body.match(/^#{1,3}\s+(.+)$/m);
   return (heading?.[1] ?? fallback).trim().slice(0, 80);
 }
+
+// Said only where Bloks can read a key file at all, as `bloks help`
+// lists the command only there (server/keys-file.ts).
+const HEARING_GUIDE = keysFileSupported()
+  ? " When the owner asks here to set up voice transcription with an OpenAI key in a file, `hearing setup --file <absolute path>` asks Bloks for it. " +
+    "Pass exactly the file they named, or tell them which one you chose. Bloks leaves hearing that works as it is, and otherwise shows them a card of its own " +
+    "to approve or decline; nothing they say or type sets it up. Tell them the card is there and that they approve it on a paired phone or in a browser " +
+    "signed in to Bloks, not in the Bloks window on this computer."
+  : "";
 
 // ── the bundled pack ──────────────────────────────────────────────────
 // Starter skills every install gets. Read-only: editing one produces a
@@ -455,7 +465,7 @@ Approval: none needed.`,
   {
     id: "using-bloks",
     name: "Using Bloks",
-    description: "Read before acting on Bloks itself for the person: hiring, a new conversation tab or a handoff, rooms, routines, watchers, their list of things to do, sharing files, and what only the person can do",
+    description: "Read before acting on Bloks itself for the person: hiring, a new conversation tab or a handoff, rooms, routines, watchers, their list of things to do, sharing files, the Library and canvases, and what only the person can do",
     // Every command `bloks help` lists is named here, which
     // test/agent-tab.test.ts holds it to, so a command added to the CLI
     // without a line here fails the build rather than going unmentioned.
@@ -488,8 +498,9 @@ Not for: the work itself. Do what was asked; reach for these only when Bloks has
 
 ## Files, answers and the person
 - \`quiet\` accepts a quiet finish for the current eligible turn when nothing needs the person. Run it before writing text, then let the turn finish. A refused or uncertain call requires a substantive reply; use the legacy QUIET word only if the command is unavailable.
+- \`library\` lists the Library: your own files, the files of other agents the person kept (starred or in a collection), and the canvases; \`library read <name>\` reads one. \`canvas\` works on a canvas, a board the person draws on with you: \`canvas read <id>\` says what is on it with each thing's id, and \`canvas add <id> note "<words>"\` (or text, box, \`arrow <from> <to>\`, \`image <file>\`) puts something on it that appears where it is open. Stars, collections, renaming and deleting are the person's.
 - \`share <file>\` puts a file in the chat as a card and gives a link; \`telegram\` sends one to their Telegram chat with your bot; \`show\` answers with a chart or a table. When the person asks you to share a file by its path (a link they could not open from another device), share that exact file with \`share\`; if you cannot read it or it cannot be shared, say why instead.
-- \`terminal run <command>\` starts something that keeps running (a dev server, a watcher, tests the person wants to watch) in a terminal tab of your own beside the chat, where they can see it; your ordinary commands still run in your own shell. \`terminal read\`, \`list\` and \`stop\` act on your own tabs only, never the person's. \`dock show\` brings a panel in front of the person in this conversation (one of your shared files, the changes, the browser on a page, one of your tabs) when showing helps more than describing; say in your reply what you showed.
+- \`terminal run <command>\` starts something that keeps running (a dev server, a watcher, tests the person wants to watch) in a terminal tab of your own beside the chat, where they can see it; your ordinary commands still run in your own shell. \`terminal read\`, \`list\` and \`stop\` act on your own tabs only, never the person's. \`dock show\` brings a panel in front of the person in this conversation (one of your shared files, the changes, the browser on a page, one of your tabs, a canvas) when showing helps more than describing; say in your reply what you showed.
 - \`secret\` asks for a key through a secure field; never ask for one in the chat. \`note\` suggests a fact about the person for them to keep or not.
 - \`questions\` lists the questions you asked without waiting that nobody has answered. Once the person settles one some other way, \`unask <id>\` withdraws it, so it stops asking for them; nothing is answered for them.
 - \`memory\` and \`recall\` are your own notes and past conversations. \`skills\` and \`skill\` read the library; \`skill revise\` only proposes a change.
@@ -499,13 +510,13 @@ Not for: the work itself. Do what was asked; reach for these only when Bloks has
 ## What only the person can do
 Say so plainly, and show them where rather than naming a page from memory:
 - \`where <words>\` finds the page and the way there in words. \`open <page-id>\` puts a card in the chat whose one button takes them there; it only opens the page.
-- \`settings propose\` lists the few everyday settings you may change for them, on a card they answer with Change or Keep. \`models propose\` puts other agents' engines and models on one card they apply whole or keep, and \`models withdraw <id>\` takes back one they have not answered. When the owner tells you plainly in this conversation to change agents' models ("move everyone on Opus 5 to Opus 5.5", "upgrade all to the latest version"), \`models apply-instruction\` carries out their message with no card: Bloks reads their words itself, changes only the primary models they named on the engines those agents are on, and answers what it saved. Tell them that, agent by agent; when it says to ask, ask which agents or model they mean. A switch of engine or anything unclear stays a proposal. Anything else is theirs to change.
+- \`settings propose\` lists the few everyday settings you may change for them, on a card they answer with Change or Keep. \`models propose\` puts other agents' engines and models on one card they apply whole or keep, and \`models withdraw <id>\` takes back one they have not answered. When the owner tells you plainly in this conversation to change agents' models ("move everyone on Opus 5 to Opus 5.5", "upgrade all to the latest version"), \`models apply-instruction\` carries out their message with no card: Bloks reads their words itself, changes only the primary models they named on the engines those agents are on, and answers what it saved. Tell them that, agent by agent. If a fleet request is unclear, ask only what is missing. A switch of engine stays a proposal. For a clear, authorized request to change your own model or effort on your current engine, you can edit only the requested fields with \`PATCH /api/bots/<your own id>\`: use your current \`instanceId\` and the exact model in \`modelSelection\`, or set \`effort\`, or both. Read back both saved fields for your id from \`GET /api/bots?messages=0\`. Respect negation, denials, limits, stale authority and owner-only actions.${HEARING_GUIDE}
 - Answer a card, switch which tab is open, rewind, delete an agent, set a goal (/goal in the chat).
-- Always theirs: approvals and rules, the limit on agents writing to agents, engines, sign-ins and keys, members and invites, phones and Bloks Cloud, the plan and spending limits, backups and moving or exporting a workspace, the browser's sites, Home Assistant. Point them there with \`open\`.
+- Always theirs: approvals and rules, the limit on agents writing to agents, the changes in one turn, engines, sign-ins and keys, members and invites, phones and Bloks Cloud, the plan and spending limits, backups and moving or exporting a workspace, the browser's sites, Home Assistant. Point them there with \`open\`.
 - How a feature works and where it lives: the how-bloks-works skill.
 
 ## Say what happened
-Every command answers JSON. Report what it said: the tab's title and id, whether it started or is queued, an engine warning, a card waiting. A refusal means nothing happened: say why in a sentence and what the person can do, and do not look for another way around it.
+Every command answers JSON. Report what it said: the tab's title and id, whether it started or is queued, an engine warning, a card waiting. A parse or technical failure can leave a clear request unfulfilled: use a supported action within the authority already given. Check uncertain effects before repeating anything. Clarify real ambiguity, and respect permission denials, limits and owner-only actions.
 
 Return: a sentence or two on what changed, or on what the person needs to do.
 Approval: anything that waits on a card (an app watcher, an intent, a skill revision, a new skill, model changes, a change to the home, a secret) is not done until the person says yes; say it is waiting.`,
@@ -539,6 +550,9 @@ Claude Code compacts its own session when it fills. Settings, Behaviour can comp
 ## Memory and the nightly tidy
 Each agent's memory is plain Markdown (MEMORY.md and topic files) in its own folder. The Memory page holds every agent's files, the shared memory every agent reads, notes about the person and a journal of every change with undo. Each night between 01:00 and 05:00 memory is tidied: lines ending "(until YYYY-MM-DD)" go after that day, and the agent's engine merges and trims; a whole night undoes at once. Where: Memory (\`memory\`); Settings, Behaviour, Tidy memory every night (\`behaviour\`); notes they kept in Settings, About you (\`about-you\`). You: \`memory\` for your own; \`note\` suggests a fact for them to keep or not; \`settings propose memory.tidy\`. Only the person: the shared memory, keeping notes.
 
+## The Library and canvases
+The Library, on the rail, holds every agent's files in one place, newest first, as a grid or a list, sorted and filtered by agent, type and name. The person stars files, keeps them in collections of their own (the files stay where their agents saved them), opens, downloads and deletes them, and goes back to the conversation a file was carded in. Canvases are boards in the Library that the person and agents draw on together; one opens in the side panel too, and files drop onto it. Where: Library (\`library\`). You: \`library\` lists your files, the ones the person kept and the canvases; \`canvas\` reads one and adds to it; \`dock show canvas <id>\` shows one. Only the person: stars, collections, renaming and deleting.
+
 ## Recall
 Before a turn, an agent brings up what is relevant from its other conversations and says exactly what it was given. Its own search reaches its conversations, the rooms it is in and its memory. Where: Settings, Behaviour, Bring up other conversations (\`behaviour\`). You: \`recall <words>\`; \`settings propose recall.beforeTurn\`.
 
@@ -546,7 +560,7 @@ Before a turn, an agent brings up what is relevant from its other conversations 
 Ask first, Accept edits, Auto (only rules refuse) or Full access, which takes the engines' own guards off. A card shows the command, file, diff or page and blocks the turn. Rules are sentences; a deny beats an allow. Repeated approvals are offered as a rule, never for deleting, money or credentials. Work somebody else started never runs in Full access. Where: Settings, Rules and approvals (\`rules\`); new agents' start in Settings, New agents (\`new-agents\`). Only the person, always.
 
 ## Agents working with agents
-\`say\` hands work to another agent; \`tab\` opens a conversation for it. A turn may make twelve changes, plus one message kept back to report. Each message an agent sends starts one step further along a chain; past the limit (twelve by default, 1 to 50) the words are held for the person. A budget across tasks is off unless they set one. Where: Settings, Behaviour, Agent-to-agent limit (\`behaviour\`). Only the person changes these.
+\`say\` hands work to another agent; \`tab\` opens a conversation for it. A turn of their own agents may make twelve changes, or twenty-four if they chose that, plus one message kept back to send straight to another agent to report; Telegram replies in a group or to someone without full access, and an admin's messages, stay at twelve. A retry, the backup or a pickup after a restart counts again, so one request can use more than one allowance. Each message an agent sends starts one step further along a chain; past the limit (twelve by default, 1 to 50) the words are held for the person. A budget across tasks is off unless they set one. Where: Settings, Behaviour, Agent-to-agent limit and Changes in one turn (\`behaviour\`). Only the person changes these.
 
 ## Rooms and Auto
 In a room agents take turns and the lead speaks last. Who answers a message naming nobody: everyone, the lead, or Auto, where a small model picks the member whose role fits and the lead answers when it is unsure; @Name always wins. A room can be carried into Slack, Discord, WhatsApp or a Signal group. Where: the room's own settings; the engine Auto asks in Settings, Behaviour, Auto picks with (\`behaviour\`). You: \`room\`, \`say <room-id>\`, \`history\`.

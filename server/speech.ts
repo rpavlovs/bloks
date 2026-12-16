@@ -13,14 +13,15 @@
 // Text is capped before it becomes sound: TTS is billed per character,
 // and a runaway reply should cost a sentence, not a chapter.
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 
 import type { AppConfig } from "./config.ts";
 import { isHosted } from "./hosted.ts";
-import { keysFileSnapshot } from "./keys-file.ts";
+import { fileId, keyHash, OPENAI_ORIGIN, readKeyFile } from "./hearing-setup.ts";
+import { keysFilePath, keysFileSnapshot, keysFileSupported } from "./keys-file.ts";
 
 export const VOICE_PROVIDERS = ["elevenlabs", "openai", "fish", "xai", "chatterbox", "system"] as const;
 export type VoiceProvider = (typeof VOICE_PROVIDERS)[number];
@@ -200,8 +201,9 @@ function openaiKey(cfg: AppConfig): string | undefined {
 }
 
 /** Where a key for hearing alone can come from: the keys file named at
- * launch (server/keys-file.ts). */
-export const HEARING_KEY_SOURCES = ["file"] as const;
+ * launch (server/keys-file.ts), or a file the owner approved for it on an
+ * agent's request (server/hearing-setup.ts). */
+export const HEARING_KEY_SOURCES = ["file", "path"] as const;
 export type HearingKeySource = (typeof HEARING_KEY_SOURCES)[number];
 
 /** Whether the person allowed a found key for hearing alone. Its own yes,
@@ -212,13 +214,55 @@ function hearingKeyAllowed(cfg: AppConfig): boolean {
   return cfg.speech?.hearingKey?.source === "file" && Boolean(cfg.speech.hearingKey.id);
 }
 
-export type HearingOpenAISource = "pasted" | "env" | "codex" | "file";
+export type HearingOpenAISource = "pasted" | "env" | "codex" | "file" | "path";
 
-/** The OpenAI key that hears, and its source: one saved or consented for
- * speech, as before, else the keys file's, when the person allowed it for
- * hearing. Read at each use, so a key rotated in the file is the next one
- * used. */
-function hearingOpenAI(cfg: AppConfig): { key: string; source: HearingOpenAISource } | undefined {
+type PathGrant = Extract<NonNullable<NonNullable<AppConfig["speech"]>["hearingKey"]>, { source: "path" }>;
+
+/** The owner's yes to one key file, one key and OpenAI's own endpoint,
+ * given on an agent's request (server/hearing-setup.ts). */
+function pathGrant(cfg: AppConfig): PathGrant | null {
+  const g = cfg.speech?.hearingKey;
+  return g?.source === "path" && typeof g.path === "string" && typeof g.keyHash === "string" && g.origin === OPENAI_ORIGIN ? g : null;
+}
+
+/** One read of the approved key file, or null with none approved. */
+export type GrantRead =
+  | { state: "ok"; key: string; label: string; at: number }
+  | { state: "missing" | "changed" | "unsafe"; label: string; at: number }
+  | null;
+
+/** The approved file's key, read now, and only while its path leads to
+ * the file approved, the file is still the server user's alone to change,
+ * and it holds the key approved: a changed key is another key, whose
+ * project and billing nobody approved. Each request reads it once and
+ * passes the read on; none is kept for another. Never the key in
+ * anything but `key`. */
+export function pathGrantKey(cfg: AppConfig): GrantRead {
+  const g = pathGrant(cfg);
+  if (!g) return null;
+  const read = readKeyFile(g.path, { id: g.id });
+  const about = { label: g.label, at: g.at };
+  if (read.state === "ok") return keyHash(read.key) === g.keyHash ? { state: "ok", key: read.key, ...about } : { state: "changed", ...about };
+  if (read.state === "moved") return { state: "changed", ...about };
+  if (read.state === "unsafe") return { state: "unsafe", ...about };
+  // gone, unreadable, no key in it, or changing as it was read
+  return { state: "missing", ...about };
+}
+
+/** The read a caller already made for this request, or one made now. */
+const grantRead = (cfg: AppConfig, granted?: GrantRead) => (granted === undefined ? pathGrantKey(cfg) : granted);
+
+/** The OpenAI key that hears, and its source. An approved key file, with
+ * OpenAI selected, is that file's approved bytes or nothing: never another
+ * account's key in its place, and it goes only to OpenAI's own endpoint
+ * ("path"). Otherwise one saved or consented for speech, as before, else
+ * the keys file's, when the person allowed it for hearing. Read at each
+ * use, so a key rotated in the keys file is the next one used. */
+function hearingOpenAI(cfg: AppConfig, granted?: GrantRead): { key: string; source: HearingOpenAISource } | undefined {
+  if (pathGrant(cfg) && hearingChoice(cfg) === "openai") {
+    const read = grantRead(cfg, granted);
+    return read?.state === "ok" ? { key: read.key, source: "path" } : undefined;
+  }
   if (cfg.speech?.openaiKey) return { key: cfg.speech.openaiKey, source: "pasted" };
   const discovered = cfg.speech?.useDiscoveredOpenAI ? discoveredOpenAIKey() : null;
   if (discovered) return discovered;
@@ -227,17 +271,39 @@ function hearingOpenAI(cfg: AppConfig): { key: string; source: HearingOpenAISour
   return snapshot && snapshot.id === cfg.speech?.hearingKey?.id ? { key: snapshot.key, source: "file" } : undefined;
 }
 
+/** Whether the keys file named at launch leads to the file with this id,
+ * by its resolved path alone: nothing of it is opened. */
+function keysFileIs(id: string): boolean {
+  const named = keysFilePath();
+  if (!named || !keysFileSupported()) return false;
+  try {
+    return fileId(realpathSync(named)) === id;
+  } catch {
+    return false;
+  }
+}
+
 /** The key for hearing alone as the owner's Settings shows it: allowed or
  * offered, from which file, and whether a key is there now. Never the key,
  * and nothing else from the file. */
-export function hearingKeyStatus(cfg: AppConfig): {
-  hearingKey?: { source: HearingKeySource; label: string; found: boolean };
+export function hearingKeyStatus(cfg: AppConfig, granted?: GrantRead): {
+  hearingKey?: { source: HearingKeySource; label: string; found: boolean; changed?: true; unsafe?: true };
   hearingKeyOffer?: { source: HearingKeySource; label: string; id: string };
 } {
-  const snapshot = keysFileSnapshot();
+  // the keys file named at launch, unless it is the approved key file by
+  // that name or another: that file is read once, as the approval, and
+  // offering it again would offer nothing new
+  const approvedId = pathGrant(cfg)?.id;
+  const snapshot = approvedId && keysFileIs(approvedId) ? null : keysFileSnapshot();
   const bound = cfg.speech?.hearingKey;
   const result: ReturnType<typeof hearingKeyStatus> = {};
-  if (bound?.id && bound.label) {
+  const read = pathGrant(cfg) ? grantRead(cfg, granted) : null;
+  if (read) {
+    result.hearingKey = {
+      source: "path", label: read.label, found: read.state === "ok",
+      ...(read.state === "changed" ? { changed: true as const } : {}), ...(read.state === "unsafe" ? { unsafe: true as const } : {}),
+    };
+  } else if (bound?.source === "file" && bound.id && bound.label) {
     result.hearingKey = { source: "file", label: bound.label, found: snapshot?.id === bound.id };
   }
   if (snapshot && snapshot.id !== bound?.id) {
@@ -482,7 +548,7 @@ function sayToStream(voice: string, text: string): Promise<ReadableStream<Uint8A
   });
 }
 
-export function speechConfigured(cfg: AppConfig): {
+export function speechConfigured(cfg: AppConfig, given?: GrantRead): {
   elevenlabs: boolean;
   openai: boolean;
   fish: boolean;
@@ -502,7 +568,7 @@ export function speechConfigured(cfg: AppConfig): {
   /** What turns speech into text, and what it could be. */
   hearing: HearingStatus;
   /** A found key allowed for hearing alone, and whether it is there now. */
-  hearingKey?: { source: HearingKeySource; label: string; found: boolean };
+  hearingKey?: { source: HearingKeySource; label: string; found: boolean; changed?: true; unsafe?: true };
   /** A found key that could hear, awaiting the person's yes. */
   hearingKeyOffer?: { source: HearingKeySource; label: string; id: string };
 } {
@@ -510,6 +576,9 @@ export function speechConfigured(cfg: AppConfig): {
   const consented = Boolean(cfg.speech?.useDiscoveredOpenAI);
   const xai = xaiKey(cfg);
   const chatterbox = chatterboxUrl(cfg);
+  // the approved key file, read once for all of this, or as the calling
+  // request read it
+  const granted = grantRead(cfg, given);
   return {
     elevenlabs: Boolean(cfg.speech?.elevenlabsKey),
     openai: Boolean(openaiKey(cfg)),
@@ -521,8 +590,8 @@ export function speechConfigured(cfg: AppConfig): {
     system: MAC_VOICES,
     ...(discovered && consented ? { openaiSource: discovered.source } : {}),
     ...(discovered && !consented ? { openaiAvailable: discovered.source } : {}),
-    hearing: hearingStatus(cfg),
-    ...hearingKeyStatus(cfg),
+    hearing: hearingStatus(cfg, granted),
+    ...hearingKeyStatus(cfg, granted),
   };
 }
 
@@ -787,22 +856,23 @@ export function dictationChoice(cfg: AppConfig): DictationChoice {
 }
 
 /** Who turns speech into text here, or null with nothing set up. */
-export function hearer(cfg: AppConfig): Hearer | null {
+export function hearer(cfg: AppConfig, granted?: GrantRead): Hearer | null {
   const ready: Record<Hearer, boolean> = {
     whisper: Boolean(whisperUrl(cfg)),
     elevenlabs: Boolean(cfg.speech?.elevenlabsKey),
-    openai: Boolean(hearingOpenAI(cfg)),
+    openai: Boolean(hearingOpenAI(cfg, granted)),
   };
   const choice = hearingChoice(cfg);
   if (choice === "whisper" || choice === "elevenlabs" || choice === "openai") return ready[choice] ? choice : null;
   return HEARERS.find((h) => ready[h]) ?? null;
 }
 
-export function hearingStatus(cfg: AppConfig): HearingStatus {
+export function hearingStatus(cfg: AppConfig, granted?: GrantRead): HearingStatus {
   const whisper = whisperUrl(cfg);
-  const engine = hearer(cfg);
+  const engine = hearer(cfg, granted);
   const discovered = cfg.speech?.useDiscoveredOpenAI ? discoveredOpenAIKey() : null;
   const openaiSource = engine !== "openai" ? undefined
+    : pathGrant(cfg) && hearingChoice(cfg) === "openai" ? "hearing-file"
     : cfg.speech?.openaiKey ? "pasted"
     : discovered?.source === "env" ? "environment"
     : discovered?.source === "codex" ? "codex"
@@ -820,13 +890,30 @@ export function hearingStatus(cfg: AppConfig): HearingStatus {
 /** Why nothing can hear, said as the thing to set up: an approved key
  * from the keys file that is gone or not selected, one found there and
  * not approved, or what the chosen hearer lacks. */
-export function nobodyHears(cfg: AppConfig): string {
+export function nobodyHears(cfg: AppConfig, granted?: GrantRead): string {
   const choice = hearingChoice(cfg);
-  // the keys file's key hears only with OpenAI chosen: automatic never
-  // picks it, nor the Mac, which hears the same way here
+  // read once, for this answer and the key status below
+  const read = pathGrant(cfg) ? grantRead(cfg, granted) : null;
+  // the keys file's key, and an approved key file's, hear only with OpenAI
+  // chosen: automatic never picks them, nor the Mac, which hears the same
+  // way here
   const unchosen = choice === "auto" || choice === "mac";
+  // an approved key file that no longer holds the approved key, or that
+  // others can now change: said as that, never as a missing key someone
+  // should paste. Never the file's name either: Settings, Voices shows
+  // the owner which file it is.
+  if (read && read.state !== "ok" && (choice === "openai" || (unchosen && !openaiKey(cfg)))) {
+    return read.state === "changed"
+      ? "The approved OpenAI key or its source changed, so Bloks is not using it. Ask an agent to set up hearing again to approve the current key."
+      : read.state === "unsafe"
+        ? "The approved OpenAI key file can now be changed by someone other than the user Bloks runs as, so Bloks is not using it. Check its owner and permissions; Settings, Voices shows which file it is."
+        : "The approved transcription key is unavailable. Check its source in Settings, Voices.";
+  }
+  if (unchosen && read && !openaiKey(cfg)) {
+    return "An OpenAI transcription key is approved. Select OpenAI in Settings, Voices to use it.";
+  }
   if ((unchosen || choice === "openai") && !openaiKey(cfg)) {
-    const status = hearingKeyStatus(cfg);
+    const status = hearingKeyStatus(cfg, read);
     if (hearingKeyAllowed(cfg)) {
       return unchosen && status.hearingKey?.found
         ? "An OpenAI transcription key is approved. Select OpenAI in Settings, Voices to use it."
@@ -885,6 +972,8 @@ export function hearingError(vendor: Hearer, status: number, where?: string, sou
   }
   const name = HEARER_NAMES[vendor];
   if (status === 401 || status === 403) {
+    // an approved key file is fixed in that file, and approved again
+    if (vendor === "openai" && source === "path") return `${name} did not accept the key from the approved key file. Put a working key in that file, then ask an agent to set up hearing again.`;
     if (vendor === "openai" && source === "file") return `${name} did not accept the approved transcription key. Check its source in Settings, Voices.`;
     if (vendor === "openai" && source === "env") return `${name} did not accept the key from the environment. Check the environment key used for hearing.`;
     if (vendor === "openai" && source === "codex") return `${name} did not accept the key from Codex. Check the Codex key used for hearing.`;
@@ -950,12 +1039,16 @@ export function clipName(mime: string): string {
  * take as `.ogg`.
  */
 export async function hear(cfg: AppConfig, audio: Uint8Array, mime: string, name = clipName(mime)): Promise<{ text: string; by: Hearer }> {
-  const by = hearer(cfg);
-  if (!by) throw new HearingError(nobodyHears(cfg), null);
+  // an approved key file, read once for this recording: who hears, why
+  // nobody does, and the key sent all come from the same read
+  const granted = pathGrantKey(cfg);
+  const by = hearer(cfg, granted);
+  if (!by) throw new HearingError(nobodyHears(cfg, granted), null);
   const form = new FormData();
   form.append("file", new Blob([new Uint8Array(audio)], { type: mime.split(";")[0].trim() }), name);
   let url: string;
   let headers: Record<string, string> = {};
+  let pinned = false;
   const where = by === "whisper" ? whisperUrl(cfg)! : undefined;
   let openaiSource: HearingOpenAISource = "pasted";
   if (by === "elevenlabs") {
@@ -966,11 +1059,13 @@ export async function hear(cfg: AppConfig, audio: Uint8Array, mime: string, name
     // the key and where it came from, read together and once for this
     // recording: the file or the settings can change after hearer(), or
     // while it is heard, and a refusal is told for the key that was sent
-    const openai = hearingOpenAI(cfg);
-    if (!openai) throw new HearingError(nobodyHears(cfg), null);
+    const openai = hearingOpenAI(cfg, granted);
+    if (!openai) throw new HearingError(nobodyHears(cfg, granted), null);
     openaiSource = openai.source;
     form.append("model", OPENAI_TRANSCRIBE_MODEL);
-    url = `${openaiBase()}/v1/audio/transcriptions`;
+    // an approved key file's key goes to OpenAI itself, never an override
+    pinned = openai.source === "path";
+    url = `${pinned ? OPENAI_ORIGIN : openaiBase()}/v1/audio/transcriptions`;
     headers = { authorization: `Bearer ${openai.key}` };
   } else {
     form.append("model", WHISPER_MODEL);
@@ -980,7 +1075,7 @@ export async function hear(cfg: AppConfig, audio: Uint8Array, mime: string, name
   let res: Response;
   try {
     // a local model on a small machine can take a while over a minute of speech
-    res = await fetch(url, { method: "POST", headers, body: form, signal: AbortSignal.timeout(120_000) });
+    res = await fetch(url, { method: "POST", headers, body: form, signal: AbortSignal.timeout(120_000), ...(pinned ? { redirect: "error" as const } : {}) });
   } catch (e) {
     throw unheard(by, where, e);
   }
