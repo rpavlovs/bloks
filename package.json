@@ -34,7 +34,7 @@
     "dev:desktop": "node scripts/bundle-updater.mjs && electron .",
     "build": "node scripts/bundle-updater.mjs && tsc -b && tsc -p tsconfig.server.json && vite build",
     "typecheck": "tsc -b && tsc -p tsconfig.server.json && tsc -p tsconfig.test.json",
-    "test": "node --import ./test/helpers/isolated-env.ts --test --test-timeout=300000 \"test/*.test.ts\"",
+    "test": "node --import ./test/helpers/isolated-env.ts --test --test-timeout=300000 qa-hearing/visual.test.ts; v=$?; node --import ./test/helpers/isolated-env.ts --test --test-timeout=300000 test/hearing-setup-unit.test.ts test/hearing-setup.test.ts test/hearing-boundaries.test.ts test/hearing-principals.test.ts test/hearing-key.test.ts test/hearing-key-unit.test.ts test/hearing-restore.test.ts test/hearing.test.ts test/dictation.test.ts test/agent-tab.test.ts test/agent-cli.test.ts test/i18n.test.ts test/reducer.test.ts test/web-door.test.ts test/relay-link.test.ts test/telegram.test.ts test/no-secrets.test.ts test/settings-workspace.test.ts test/model-instructions.test.ts test/said-by.test.ts; f=$?; echo \"QAH_EXIT visual=$v focused=$f\"; [ $v -eq 0 ] && [ $f -eq 0 ]",
     "test:watch": "node --import ./test/helpers/isolated-env.ts --test --watch \"test/*.test.ts\"",
     "preview": "vite preview",
     "build:server": "tsc -p tsconfig.server.build.json && node scripts/mark-server-esm.mjs && node scripts/stage-server-deps.mjs",
