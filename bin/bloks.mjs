@@ -93,8 +93,9 @@ const COMMANDS = {
       "It waits a minute for their answer; proposal <id> waits again. withdraw <id> takes back a card of yours they have not answered, and nothing changes. " +
       "apply-instruction carries out the owner's own instruction in this conversation to change agents' models (\"switch everyone on Opus 5 to Opus 5.5\", \"upgrade all to the latest version\"), with no card: " +
       "--message names their message (default: their newest here). The server reads their words itself and changes only the primary model of the agents they named, on the engines those agents are on; " +
-      "it answers what changed, read back as saved, what was skipped and why, or that you should ask them which model they mean. Each message is carried out once. " +
-      "An engine switch, someone else's agents or anything unclear stays a proposal. Another agent's settings are never changed directly",
+      "it answers what changed, read back as saved, what was skipped and why, or that a fleet request needs clarification. Each message is carried out once. " +
+      "For a clear, authorized change to your own model or effort on your current engine, PATCH /api/bots/<your own id> with only the requested fields, using the current instanceId and exact model for modelSelection, and read back both saved fields for your id from GET /api/bots?messages=0. " +
+      "After a parse or technical failure, use a supported action within existing authority and check uncertain effects before repeating it. Clarify real ambiguity; respect negation, denials, limits and owner-only actions. An engine switch stays a proposal; another agent's settings are not changed directly except by an authorized fleet instruction",
     run: (args) => {
       if (args[0] === "propose") {
         const flags = parseFlags(args.slice(1));
@@ -128,6 +129,30 @@ const COMMANDS = {
       return request("GET", "/api/agent/models");
     },
   },
+  // listed only where Bloks can read a key file at all (server/keys-file.ts)
+  ...(process.platform === "linux" ? {
+    hearing: {
+      use: "hearing setup --file <absolute path> [--message <id>]",
+      about:
+        "setup asks, in a turn answering the owner here, to set up hearing, which turns their calls, meeting notes, dictation and voice messages into text, " +
+        "with the OPENAI_API_KEY in a file: --file is that file as an absolute path, exactly the one they named (if they named none, tell them which one you chose); " +
+        "--message names their message (default: their newest here). Bloks reads none of their words, so nothing they say or type sets it up. " +
+        "It checks that the file belongs to the user Bloks runs as and that nobody else can change it, then shows them a card of its own: the path, the file it leads to, " +
+        "when it last changed, what the key is used for, where it goes and who pays, with Approve and Decline. Nothing is read or sent unless they approve it there, " +
+        "on a paired phone or in a browser signed in to Bloks; the Bloks window on this computer cannot approve it. Tell them that. " +
+        "Hearing that works stays as it is, and a file they approved before that still holds the key they approved gets no new card and no change. " +
+        "You never see or send the key. Each message is carried out once; the same --message again says where its card stands",
+      run: (args) => {
+        if (args[0] !== "setup") throw new Error("hearing takes setup, like `hearing setup --file /home/me/project/.env`");
+        const flags = parseFlags(args.slice(1));
+        const message = flags.message && flags.message !== "true" ? flags.message : undefined;
+        const file = flags.file && flags.file !== "true" ? flags.file : undefined;
+        // anything else is passed on only to be named as unread
+        const also = [...positional(args.slice(1)), ...Object.keys(flags).filter((k) => k !== "message" && k !== "file").map((k) => `--${k}`)];
+        return request("POST", "/api/agent/hearing/setup", { ...(message ? { message } : {}), ...(file ? { file } : {}), ...(also.length ? { also } : {}) });
+      },
+    },
+  } : {}),
   where: {
     use: "where <words…>",
     about:
@@ -297,18 +322,18 @@ const COMMANDS = {
     },
   },
   dock: {
-    use: "dock show <files|changes|browser|terminal|timeline|computer> [target] [--line <n>]",
+    use: "dock show <files|changes|browser|terminal|timeline|computer|canvas> [target] [--line <n>]",
     about:
       "bring a panel of the side dock in front of the person, in this conversation only, when showing helps more than describing: " +
       "files <name> [--line <n>] opens one of your shared files (a name from your files folder; share a file first if it is elsewhere), " +
       "changes [<path>] [--line <n>] the files this conversation changed, at one of them, browser [<url>] the Bloks browser on a page, " +
-      "terminal [<tab>] one of your own terminal tabs, timeline this turn's steps, computer your computer. " +
+      "terminal [<tab>] one of your own terminal tabs, timeline this turn's steps, computer your computer, canvas [<id>] one of the workspace's canvases. " +
       "It follows the person's lead: nothing opens in a room, without room beside the chat, or while they type in the dock, and a panel they closed stays closed for the rest of this turn. " +
       "Do not show the same thing again and again; say in your reply what you showed",
     run: (args) => {
       const [sub, panel, ...rest] = args;
       if (sub !== "show") throw new Error("dock does show: `bloks dock show changes`, `bloks dock show files report.md --line 12`");
-      if (!panel) throw new Error("dock show needs a panel: files, changes, browser, terminal, timeline or computer");
+      if (!panel) throw new Error("dock show needs a panel: files, changes, browser, terminal, timeline, computer or canvas");
       const flags = parseFlags(rest);
       const words = positional(rest);
       const line = flags.line && flags.line !== "true" ? Number(flags.line) : undefined;
@@ -461,11 +486,12 @@ const COMMANDS = {
     },
   },
   tab: {
-    use: "tab <agent-id|me> [--title <title>] <first message…>",
+    use: "tab <agent-id|me> [--title <title>] [--task <name>] <first message…>",
     about:
       "open a new conversation, a tab of its own, for yourself (me) or another agent, with its first message in it, which starts a turn there. " +
       "Use it for a separate piece of work the person wants kept apart; `say` answers the conversation it is replying to, or goes on in an agent's first conversation when it is a new request, and `fresh` keeps this one with a new session. " +
       "--title names the tab, in up to 40 characters; without it the tab is named from the message. " +
+      "--task names the separate task the tab is for, as `say --task` does, so its turns count as that task's own run under the person's budget across tasks; without it a titled tab is a task named by its title. " +
       "It is refused, and nothing is opened, wherever `say` to that agent would be. The answer names the tab and its id",
     run: async (args) => {
       // --title anywhere before a `--`, as a pair; everything else after
@@ -481,12 +507,21 @@ const COMMANDS = {
         if (!title || title === "--") throw new Error('--title needs the name of the tab, quoted when it has spaces: --title "Setup"');
         rest.splice(at, joined ? 1 : 2);
       }
+      let task;
+      const taskEnd = rest.indexOf("--");
+      const taskAt = rest.findIndex((arg, i) => (taskEnd < 0 || i < taskEnd) && (arg === "--task" || arg.startsWith("--task=")));
+      if (taskAt >= 0) {
+        const joined = rest[taskAt].startsWith("--task=");
+        task = joined ? rest[taskAt].slice("--task=".length) : rest[taskAt + 1];
+        if (!task || task === "--") throw new Error('--task needs the name of the task, quoted when it has spaces: --task "QA pass"');
+        rest.splice(taskAt, joined ? 1 : 2);
+      }
       const ended = rest.indexOf("--");
       if (ended >= 0) rest.splice(ended, 1);
       const [target, ...words] = rest;
       const text = words.join(" ").trim();
       if (!target || !text) throw new Error("tab needs who it is for (an agent id, or me for yourself) and its first message");
-      const opened = await request("POST", "/api/agent/conversations", { to: target, text, ...(title ? { title } : {}) });
+      const opened = await request("POST", "/api/agent/conversations", { to: target, text, ...(title ? { title } : {}), ...(task ? { task } : {}) });
       return { ...opened, said: `Opened "${opened.title}" for ${opened.agent?.name ?? target} (conversation ${opened.taskId}).` };
     },
   },
@@ -1415,6 +1450,87 @@ const COMMANDS = {
       return upload(`/api/bots/${me.botId}/artifacts?name=${encodeURIComponent(name)}`, real);
     },
   },
+  library: {
+    use: "library | library read <name> [--agent <agentId>]",
+    about:
+      "the Library: your own files, the files of other agents the person kept (starred or put in a collection), with which collections they are in, and the canvases. " +
+      "read <name> answers one file's words (text files; anything else, its path and type): one of yours, or with --agent one the person kept of another agent's. " +
+      "Reading only: the person stars, collects and deletes",
+    run: (args) => {
+      if (!args.length) return request("GET", "/api/library");
+      const [sub, ...rest] = args;
+      if (sub !== "read") throw new Error("library takes read <name>, or nothing to list the Library");
+      const flags = parseFlags(rest);
+      const name = positional(rest).join(" ").trim();
+      if (!name) throw new Error("library read needs a file's name, as `bloks library` lists it");
+      const query = new URLSearchParams({ name });
+      if (flags.agent && flags.agent !== "true") query.set("agent", flags.agent);
+      return request("GET", `/api/library/read?${query}`);
+    },
+  },
+  canvas: {
+    use:
+      'canvas list | canvas new <name...> | canvas read <id> [--full] | canvas add <id> note|text|box|ellipse|diamond "<words>" [--color <colour>] [--at <x,y>] [--size <w>x<h>] [--ref <name>] | ' +
+      "canvas add <id> arrow <from> <to> [\"<label>\"] | canvas add <id> image|file <name> [--at <x,y>] | canvas add <id> --json '<items>'",
+    about:
+      "canvases are boards the person and agents draw on together, listed in the Library. list them; new starts one by name; " +
+      "read says in a few lines what is on one (each thing with its id, words and place) and then gives its elements, trimmed (--full for every field). " +
+      "add puts things on one, and whoever has it open sees them appear: a note (a coloured sticky note: yellow, blue, green, red, purple, orange, grey, white), " +
+      "text, a box, ellipse or diamond with words in it, an arrow joining two things by their ids, or one of your files: a picture shows itself, any other file " +
+      "is a card that opens it. Without --at, new things go in a row below what is there. --json adds several at once as one change, each like " +
+      '{"kind":"note","text":"...","ref":"a"}, and an arrow in the same call can join them by ref: {"kind":"arrow","from":"a","to":"b"}. ' +
+      "`dock show canvas <id>` puts a canvas in front of the person. Renaming, deleting and moving things are the person's",
+    run: (args) => {
+      const [sub, id, ...rest] = args;
+      if (!sub || sub === "list") return request("GET", "/api/canvases");
+      if (sub === "new") {
+        const name = [id, ...rest].filter((w) => w !== undefined).join(" ").trim();
+        if (!name) throw new Error('canvas new needs a name, like `bloks canvas new "Launch plan"`');
+        return request("POST", "/api/canvases", { name });
+      }
+      if (!id) throw new Error(`canvas ${sub} needs the canvas's id, from \`bloks canvas list\``);
+      const route = `/api/canvases/${encodeURIComponent(id)}`;
+      if (sub === "read") {
+        const flags = parseFlags(rest);
+        return request("GET", route).then((answer) => (flags.full !== undefined ? answer : trimmedCanvas(answer)));
+      }
+      if (sub !== "add") throw new Error("canvas takes list, new, read or add");
+      const flags = parseFlags(rest);
+      if (flags.json !== undefined) {
+        let items;
+        try {
+          items = JSON.parse(flags.json);
+        } catch {
+          throw new Error("--json takes the things to add as JSON: one object, or a list of them");
+        }
+        return request("POST", `${route}/elements`, { items: Array.isArray(items) ? items : [items] });
+      }
+      const [kind, ...words] = positional(rest);
+      if (!kind) throw new Error("canvas add needs what to add: note, text, box, ellipse, diamond, arrow, image or file");
+      const item = { kind };
+      if (kind === "arrow") {
+        const [from, to, ...label] = words;
+        if (!from || !to) throw new Error("an arrow needs the two things it joins, by the ids `bloks canvas read` shows");
+        Object.assign(item, { from, to }, label.length ? { text: label.join(" ") } : {});
+      } else if (kind === "image" || kind === "file") {
+        if (!words.length) throw new Error(`${kind} needs the name of one of your files, as \`bloks library\` lists it`);
+        item.name = words.join(" ");
+      } else if (words.length) item.text = words.join(" ");
+      if (flags.color && flags.color !== "true") item.color = flags.color;
+      if (flags.ref && flags.ref !== "true") item.ref = flags.ref;
+      if (flags.at && flags.at !== "true") {
+        const [x, y] = flags.at.split(",").map(Number);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("--at takes a place on the canvas as x,y, like --at 200,140");
+        Object.assign(item, { x, y });
+      }
+      if (flags.size && flags.size !== "true") {
+        const [w, h] = flags.size.toLowerCase().split("x").map(Number);
+        if (!(w > 0 && h > 0)) throw new Error("--size takes a width and a height, like --size 240x120");
+        Object.assign(item, { w, h });
+      }
+      return request("POST", `${route}/elements`, { items: [item] });
+    },
+  },
   skill: {
     use:
       'skill <id> [--version <n>] [--file <path> [--save <path>]] | skill history <id> | skill diff <id> [--from <n>] [--to <n>] | skill revise <id> --from <version> --why "..." [--file <path>] | ' +
@@ -1715,6 +1831,24 @@ function withKeptNotes(answer, notes) {
  * shape is already written down, and reading it here keeps the two from
  * drifting apart.
  */
+/** A canvas as an agent reads it by default: the summary, and each live
+ * element with only the fields that say what and where it is, which is
+ * what a model needs to place the next thing; --full gives the rest. */
+function trimmedCanvas(answer) {
+  const keep = ["id", "type", "x", "y", "width", "height", "text", "name", "backgroundColor", "containerId", "link", "fileId", "points", "customData"];
+  const elements = (answer.elements ?? [])
+    .filter((e) => !e.isDeleted)
+    .map((e) => {
+      const out = {};
+      for (const key of keep) if (e[key] !== undefined && e[key] !== null && e[key] !== "transparent") out[key] = typeof e[key] === "number" ? Math.round(e[key]) : e[key];
+      if (e.startBinding?.elementId) out.from = e.startBinding.elementId;
+      if (e.endBinding?.elementId) out.to = e.endBinding.elementId;
+      if (Array.isArray(e.boundElements) && e.boundElements.length) out.bound = e.boundElements.map((b) => b.id);
+      return out;
+    });
+  return { canvas: answer.canvas, summary: answer.summary, elements };
+}
+
 function flagsIn(use) {
   const valued = new Set();
   const own = new Set();

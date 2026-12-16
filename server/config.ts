@@ -122,8 +122,15 @@ export interface AppConfig {
      * found in the keys file named at launch (server/keys-file.ts), for
      * turning speech into text and nothing else. Where the key is and
      * when they said yes; never the key. Saved and cleared only by
-     * /api/speech/hearing-key, never by a config write. */
-    hearingKey?: { source: "file"; id: string; label: string; at: number };
+     * /api/speech/hearing-key, never by a config write. Or ("path") the
+     * owner's Approve of a key file an agent proposed
+     * (server/hearing-setup.ts): the path, the file it led to (hashed in
+     * `id`), the hash of the one key it held then, the only place that key
+     * goes, and which agent asked. A pasted OpenAI key saved in Settings
+     * deletes it. */
+    hearingKey?:
+      | { source: "file"; id: string; label: string; at: number }
+      | { source: "path"; id: string; label: string; at: number; path: string; keyHash: string; origin: string; by?: string };
   };
   /** `sleepAfter`: minutes without work before Bloks puts an agent's
    * cloud computer to sleep (billing stops, the disk stays). 0 never. */
@@ -270,8 +277,11 @@ export interface AppConfig {
   /** Agent-started turns in a row, 1 to 50, default 12. There is no Off;
    * anything else stored here is read as 12 (agentTurnLimit). taskBudget
    * is the turns in a row the person allows across separate tasks, 2 to
-   * 100, or null or absent for none (agentTaskBudget, GitHub 326). */
-  agents?: { turnLimit?: number; taskBudget?: number | null };
+   * 100, or null or absent for none (agentTaskBudget, GitHub 326).
+   * turnChanges is the changes one turn of the owner's own agents may
+   * make, 12 or 24; anything else stored here is read as 12
+   * (turnChangesOf in server/agent-cli.ts). */
+  agents?: { turnLimit?: number; taskBudget?: number | null; turnChanges?: number };
   /** The incident desk (server/incidents.ts): on unless turned off, and
    * who leads incidents: "auto" (a room's lead, else the workspace's most
    * senior agent), "person" (always the person), or an agent's id. */

@@ -22,7 +22,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import * as attachments from "./attachments.ts";
 import { sendBody } from "./compress.ts";
 import { dismissedPreparation } from "./preparation-state.ts";
-import { agentTurnLimit, validTurnLimit, pastAgentLimit, chainName, chainExcerpt, chainLimitText, chainAgentRefusal, MIN_AGENT_CHAIN_LIMIT, MAX_AGENT_CHAIN_LIMIT, agentTaskBudget, validTaskBudget, chainPast, taskFor, taskName, chainHoldText, heldSay, heldSaysText, withHeldSay, MIN_TASK_BUDGET, MAX_TASK_BUDGET, type ChainBound, type ChainTask, type HeldSay } from "./agent-chain.ts";
+import { agentTurnLimit, validTurnLimit, chainName, chainExcerpt, chainLimitText, chainAgentRefusal, MIN_AGENT_CHAIN_LIMIT, MAX_AGENT_CHAIN_LIMIT, agentTaskBudget, validTaskBudget, chainPast, taskFor, taskName, chainHoldText, heldSay, heldSaysText, withHeldSay, MIN_TASK_BUDGET, MAX_TASK_BUDGET, MAX_TASK_NAME_CHARS, type ChainBound, type ChainTask, type HeldSay } from "./agent-chain.ts";
 import { takeBackWaiting } from "./take-back.ts";
 import { DeviceSettings, type ReportSource } from "./settings-devices.ts";
 import { CONTEXT_MS, EMPTY_STATE, FRESH_WAIT_MS, Whereabouts, cleanState, crossingWords, hearsWhere, parsePlace, placePending, placeStep, placeWords, precisionWords, readSeen, agoWords, sideOf, DEFAULT_RADIUS, type LocationState, type SharedLocation } from "./location.ts";
@@ -30,7 +30,7 @@ import { SettingsPages, type SettingsCategory } from "./settings-pages.ts";
 import { openCard, placeOf, say, where } from "./where.ts";
 import { MAX_WHY, PROPOSABLE, proposable, readValue, refusal as proposalRefusal, valueLabel, type ProposalCard, type ProposalState } from "./settings-proposals.ts";
 import { blockers as modelBlockers, changeWords, readModelProposal, type ModelProposalCard, type ModelWorld } from "./model-proposals.ts";
-import { instructionMessage, parseInstruction, planInstruction } from "./model-instructions.ts";
+import { instructionMessage, notOwners, parseInstruction, planInstruction } from "./model-instructions.ts";
 import { agentWrote, personsWords, startsChainOver } from "./said-by.ts";
 import { DEVICE_CATEGORIES, noStore, readReport, serveSettingsRead } from "./settings-read-http.ts";
 import { settingsCatalog } from "./settings-catalog.ts";
@@ -184,7 +184,7 @@ import { houseStyle, HOUSE_STYLE, replyRules } from "./house-style.ts";
 import { captureFrame, clickAt, PAGE_KEYS, pressKey, scrollAt, typeText } from "./browser-view.ts";
 import { boxClick, boxKey, boxScroll, boxType } from "./box-hands.ts";
 import { bearerToken, isLocalRequest, isLoopbackPeer, isSameOrigin } from "./http-guard.ts";
-import { startWebDoor, webCallerFor, webDevice, webDoorFrom } from "./web-door.ts";
+import { startWebDoor, webCallerFor, webCallerStill, webDevice, webDoorFrom } from "./web-door.ts";
 import * as webSignIns from "./web-sign-in.ts";
 import { boundServiceMessages, MAX_SERVICE_WAKE_BODY_BYTES, ordinaryWakeLane, readWakeInput, serviceQueueFull, serviceWakeLocal, wakeRecord, wakeStatus, wakeTextHash, wakeUuid } from "./service-wakes.ts";
 import {
@@ -324,7 +324,7 @@ import {
   type SkillFile,
 } from "./catalog.ts";
 import { CatalogInstalls, CatalogSource, checkSourceUrl, StagedReviews, type Staged, type TeamInstall } from "./catalog-source.ts";
-import { REPORT_UNCERTAIN, type ReservedReport, type ReportResponse, AgentTokens, allows, capabilities, keptBackRefusal, CLI_FROM_ENV, cliBriefing, cliMovedNote, messageHint, runsAProcess, secretHint, type AgentToken } from "./agent-cli.ts";
+import { REPORT_UNCERTAIN, type ReservedReport, type ReportResponse, AgentTokens, allows, capabilities, keptBackRefusal, keptBackStatus, CLI_FROM_ENV, cliBriefing, cliMovedNote, messageHint, runsAProcess, secretHint, changesInWords, turnChangesOf, validTurnChanges, type AgentToken } from "./agent-cli.ts";
 import {
   CACHE_LIFETIME_MS,
   COMPACT_AT,
@@ -555,6 +555,8 @@ import {
 import { selfEditRefusal } from "./agent-self-edit.ts";
 import { fetchWatchedPage } from "./watched-fetch.ts";
 import { carriesLocalKey, makeLocalKey, LOCAL_KEY_HEADER } from "./local-key.ts";
+import { checkSourcePath, checkWithOpenAI, endedText, fileId, hearingBasis, HearingOffers, keyHash, lookAtKeyFile, NOT_HERE, OFFER_TITLE, OFFER_TTL_MS, OPENAI_ORIGIN, offerText as hearingOfferText, readKeyFile, sameFile, WHERE_TO_APPROVE, type HearingOffer, type OfferState } from "./hearing-setup.ts";
+import { keysFileLabel, keysFileSupported } from "./keys-file.ts";
 import { adoptPath, resolveOnPath, widenPath } from "./path.ts";
 import {
   AuditLog,
@@ -572,6 +574,9 @@ import {
 } from "./connections.ts";
 import { checkGitHubCli, execRunner, ghHint, GH_SETUP_GIT, GH_SIGN_IN, type GitHubCliStatus } from "./cli-plugins.ts";
 import { ExtensionStore, extensionsRoute } from "./extension-routes.ts";
+import { CanvasStore } from "./canvases.ts";
+import { LibraryIndex } from "./library.ts";
+import { libraryRoute, type LibraryDeps } from "./library-routes.ts";
 import { claimDataFolder, inUseMessage } from "./data-lock.ts";
 import { BRIEF_ASK, describe as describeRoutine, FAILS_TO_PAUSE, isQuiet as quietRoutine, isQuietReply, lastReportNote, MAX_ROUTINES, normalize as normalizeRoutine, nextScheduledAfter, lastScheduledBefore, promptTooLong, QUIET_ASK, QUIET_COMMAND_ASK, type Routine, RoutineStore, scheduleProblem, todoAsk } from "./routines.ts";
 import { catchUpText, engineIsFresh, freshTurnText } from "./turn-context.ts";
@@ -1211,9 +1216,9 @@ function dockAsk(
   body: Record<string, unknown>,
 ): { ask: { botId: string; threadId: string; panel: string; target?: Record<string, unknown> } } | { status: number; error: string } {
   const panel = typeof body.panel === "string" ? body.panel.trim().toLowerCase() : "";
-  const names: Record<string, string> = { files: "docs", file: "docs", docs: "docs", doc: "docs", changes: "changes", browser: "browser", terminal: "terminal", timeline: "trace", trace: "trace", computer: "computer" };
+  const names: Record<string, string> = { files: "docs", file: "docs", docs: "docs", doc: "docs", changes: "changes", browser: "browser", terminal: "terminal", timeline: "trace", trace: "trace", computer: "computer", canvas: "canvas" };
   const id = names[panel];
-  if (!id) return { status: 400, error: "dock show takes files, changes, browser, terminal, timeline or computer" };
+  if (!id) return { status: 400, error: "dock show takes files, changes, browser, terminal, timeline, computer or canvas" };
   const target = typeof body.target === "string" ? body.target.trim() : "";
   const line = Number(body.line);
   const at = Number.isInteger(line) && line > 0 && line < 10_000_000 ? line : undefined;
@@ -1234,6 +1239,11 @@ function dockAsk(
   if (id === "browser") {
     if (!/^https?:\/\//i.test(target) || target.length > 2000) return { status: 400, error: "dock show browser takes an http or https address" };
     return { ask: { ...ask, target: { kind: "page", url: target } } };
+  }
+  if (id === "canvas") {
+    // a canvas is the workspace's, so any agent may show one it can read
+    if (!canvasStore.exists(target)) return { status: 404, error: `there is no canvas ${target}: \`bloks canvas list\` lists them` };
+    return { ask: { ...ask, target: { kind: "canvas", id: target } } };
   }
   if (id === "terminal") {
     const session = /^[\w-]+$/.test(target) ? terminals.get(bot.id, target) : null;
@@ -2212,6 +2222,9 @@ interface Asked {
   replyTo?: ReplyRef;
   mentionContext?: string;
   answering?: { peerId: string; peerName: string; laneId?: string };
+  /** The changes its credential could make (agents.turnChanges), as the
+   * turn that was asked it began, which a retry or the backup keeps. */
+  changes?: number;
 }
 interface Recovery {
   asked: Asked;
@@ -3895,10 +3908,31 @@ async function checkEngineUpdates() {
 setTimeout(() => void checkEngineUpdates(), 20_000).unref?.();
 setInterval(() => void checkEngineUpdates(), 6 * 60 * 60_000).unref?.();
 
+/** The Library's own index (server/library.ts), made on first use: a file
+ * carded before the rest of the server has started is still noted. */
+let libraryIndexHeld: LibraryIndex | null = null;
+const libraryIndex = () => (libraryIndexHeld ??= new LibraryIndex(join(DATA_DIR, "library.json")));
+
+/** A file put in a conversation as a card: the Library keeps which
+ * conversation, so it can take the person back there. Not for a member's
+ * private conversation, which the owner's Library does not see. */
+function noteLibraryOrigin(threadId: string, message: SeenMessage) {
+  if (message.kind !== "artifact" || !message.artifact?.name || !message.id) return;
+  const botId = message.from ?? store.botByThread(threadId)?.id;
+  if (!botId || privateTo(threadId, botId)) return;
+  libraryIndex().noteOrigin(botId, message.artifact.name, { threadId, messageId: message.id, at: Date.now() });
+}
+
 function broadcast(payload: unknown) {
   // a routine or a watcher changed: a sleeping machine's next wake may too
   const kind = (payload as { kind?: unknown } | null)?.kind;
   if (kind === "routines" || kind === "watchers") nextDueChanged();
+  if (kind === "message") {
+    try {
+      const { threadId, message } = payload as { threadId: string; message: SeenMessage };
+      noteLibraryOrigin(threadId, message);
+    } catch {}
+  }
   // a run from a script reads what its conversations say off the same
   // frames the app does (server/runs.ts)
   if (kind === "message" && runs.active) {
@@ -4417,6 +4451,7 @@ function askAgain(bot: BotRecord, laneId: string, recovery: Recovery, delay: num
       ...(asked.mentionContext ? { mentioned: { notes: [], context: asked.mentionContext } } : {}),
       ...(asked.answering ? { answering: asked.answering } : {}),
       ...(requester ? { requester } : {}),
+      ...(asked.changes !== undefined ? { turnChanges: asked.changes } : {}),
     }).catch((e) => {
       if (recoveries.get(laneId) === recovery) recoveries.delete(laneId);
       const why = redactSecrets(e instanceof Error ? e.message : String(e));
@@ -6451,6 +6486,8 @@ async function onRuntimeEvent(event: RuntimeEvent) {
         // lend its trust to someone else's words asked again
         const requester = laneRequester.get(event.threadId) ?? askedLast.get(event.threadId);
         const serviceMessages = turnAsked.get(event.threadId)?.serviceMessages;
+        // the number this work began with, read now for the same reason
+        const changes = turnAsked.get(event.threadId)?.changes;
         void (async () => {
           const folded = await foldContext(bot.id, event.threadId, true).catch(() => false);
           if (folded && said?.text) {
@@ -6458,7 +6495,7 @@ async function onRuntimeEvent(event: RuntimeEvent) {
             // when the retry cannot start. Another agent's words and a
             // service's wake are asked again framed as they were first.
             const words = said.agent?.dir === "in" || said.via === "service" ? storedPrompt(said) : said.text;
-            await startTurn(bot.id, words, { taskId: event.threadId, presetMessage: true, retry: true, byYou: turnsForYou.has(event.threadId), ...(serviceMessages ? { serviceMessages } : {}), routine: said.via === "routine" ? said.routine : undefined, ...(requester ? { requester } : {}) }).catch(
+            await startTurn(bot.id, words, { taskId: event.threadId, presetMessage: true, retry: true, byYou: turnsForYou.has(event.threadId), ...(serviceMessages ? { serviceMessages } : {}), routine: said.via === "routine" ? said.routine : undefined, ...(requester ? { requester } : {}), ...(changes !== undefined ? { turnChanges: changes } : {}) }).catch(
               (e) => endTelegramWaits(event.threadId, `Could not answer: ${redactSecrets(e instanceof Error ? e.message : String(e))}`),
             );
           } else {
@@ -8237,6 +8274,11 @@ async function startClaimedTurn(
      * (recoverTurn), which keeps the message's place in what has been
      * tried for it. */
     recovery?: Recovery["stage"];
+    /** The changes the failed turn's credential could make (Asked.changes),
+     * for a retry or backup Bloks starts in this running server. Read
+     * only with `retry` or `fallback`; any other turn reads the choice
+     * as saved now. */
+    turnChanges?: number;
     /** Server-created accepting instance for a queued native command. */
     commandInstance?: string;
     /** How many turns in a row agents have started, this one included,
@@ -8354,6 +8396,16 @@ async function startClaimedTurn(
   // (or startTurn lets go of it, if this start gives up first).
   claim.lane = task.id;
   claimedLanes.set(task.id, claim);
+  // The changes this turn's own credential may make (agents.turnChanges),
+  // read now as it begins: the credential is minted further on, once the
+  // engine's place is ready, and a choice saved meanwhile is the next
+  // turn's. A retry or backup Bloks starts in this running server keeps
+  // the number the failed turn began with; a pickup after a restart, and
+  // anything new, reads the choice as saved. Each credential still starts
+  // its count at nothing (AgentTokens.mint).
+  const turnChanges = !opts.carriedOn && (opts.retry || opts.fallback) && validTurnChanges(opts.turnChanges)
+    ? opts.turnChanges
+    : turnChangesNow();
   // Do not attach personal additions to a room, command, automation or
   // another agent's turn. A retry or backup is a different attempt too.
   const native = acceptingNative(bot, task.id);
@@ -8763,6 +8815,7 @@ async function startClaimedTurn(
       ...(opts.routine ? { routine: opts.routine } : {}),
       ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
       ...(opts.mentioned?.context ? { mentionContext: opts.mentioned.context } : {}),
+      changes: turnChanges,
     });
   } else if (blok || command) turnAsked.delete(task.id);
   // A named skill injects instructions. Take names from the person's
@@ -9796,7 +9849,7 @@ async function startClaimedTurn(
       const credential = personSource
         ? agentTokens.mintReply(bot.id, task.id, Date.now(), personSource, laneTurns.get(task.id) ?? 0)
         : !sharing && owners && runsAProcess(instance.driverKind)
-          ? agentTokens.mint(bot.id, task.id, Date.now(), laneTurns.get(task.id) ?? 0)
+          ? agentTokens.mint(bot.id, task.id, Date.now(), laneTurns.get(task.id) ?? 0, turnChanges)
           : messageRoute === "cli"
             ? agentTokens.mintMessenger(bot.id, task.id, Date.now(), laneTurns.get(task.id) ?? 0)
             : null;
@@ -10943,7 +10996,7 @@ async function fireWatcher(w: Watcher, bot: BotRecord, what: string) {
     // Busy, or Bloks finishing up to restart, it waits in the same queue
     // as a person's message would.
     const lane = watcherLane(w, bot);
-    const chain = w.chain ? { chain: w.chain } : {};
+    const chain = w.chain ? { chain: w.chain, ...(w.chainTask ? { chainTask: w.chainTask } : {}) } : {};
     // what the turn does to a watched folder is its own (ownTurns), noted
     // before it starts, since a quick one can end before startTurn returns
     const own = (message: Message) => {
@@ -11035,8 +11088,8 @@ async function checkWatcher(id: string, manual = false): Promise<{ fired: boolea
     }
     // An agent's watcher past the limit is held without looking, so
     // whatever changed is still there for the look after the person's say.
-    if (chainPastLimit(w.chain ?? 0)) {
-      const why = chainHeld(`The watcher ${chainName(w.name)} did not look for ${chainName(bot.name)}.`);
+    if (filedPast(w.chain ?? 0, w.chainTask)) {
+      const why = chainHeld(`The watcher ${chainName(w.name)} did not look for ${chainName(bot.name)}.`, w.chain ?? 0, w.chainTask);
       // the person is told once a hold starts, not at every look it holds
       const toldAlready = w.lastError === why;
       w.lastCheck = Date.now();
@@ -11625,6 +11678,22 @@ async function fireAppTurn(w: Watcher, bot: BotRecord, text: string): Promise<{ 
 
 /** The installed workspace extensions (server/extension-routes.ts). */
 const extensionStore = new ExtensionStore(DATA_DIR);
+
+/** The workspace's canvases (server/canvases.ts). */
+const canvasStore = new CanvasStore(join(DATA_DIR, "canvases"));
+
+/** What the Library's routes need (server/library-routes.ts): the agents
+ * whose files it shows, which are every agent but a member's own, and a
+ * way to tell the windows when something in it changed. */
+function libraryDeps(agent: { botId: string } | null): LibraryDeps {
+  return {
+    index: libraryIndex(),
+    canvases: canvasStore,
+    agents: () => store.bots.filter((b) => !(b.solo && b.solo.by !== "owner")).map((b) => ({ id: b.id, name: b.name })),
+    agent,
+    changed: (what) => broadcast(what),
+  };
+}
 
 /**
  * An extension's words to one of the owner's agents, from a command the
@@ -13656,18 +13725,22 @@ function unaskedTurn(laneId: string): boolean {
 /** How many turns in a row agents may start in one another, or in
  * themselves, with `bloks say` before the person has a say. Each one is
  * a paid turn, and a turn's own budget (TURN_BUDGET in
- * server/agent-cli.ts) starts again in every one of them, so nothing
- * else stops two agents keeping each other going all afternoon. The
+ * server/agent-cli.ts, or the twenty-four the person may choose) starts
+ * again in every one of them, so nothing else stops two agents keeping
+ * each other going all afternoon. The
  * workspace limit defaults to twelve, and the person may set it from 1
  * to 50 (server/agent-chain.ts). Rooms have their own bound as well
  * (MAX_AGENT_HOPS in server/room-hops.ts). */
 function agentLimit(): number { return agentTurnLimit(cfg.agents?.turnLimit); }
-function chainPastLimit(depth: number): boolean { return pastAgentLimit(depth, agentLimit()); }
 /** The turns in a row the person allowed across separate tasks, or null
  * when they have not, which leaves the whole chain on the limit
  * (server/agent-chain.ts, GitHub 326). Only the person sets it: an agent
  * is refused the config route, and naming a task gives it nothing more. */
 function agentBudget(): number | null { return agentTaskBudget(cfg.agents?.taskBudget); }
+/** The changes a turn of the owner's own agents may make, twelve unless
+ * the person chose twenty-four (server/agent-cli.ts, turnChangesOf). Only
+ * the person sets it, the same way as the two above. */
+function turnChangesNow(): number { return turnChangesOf(cfg.agents?.turnChanges); }
 /** The place a message, job, routine or watcher from the turn in
  * `laneId` takes: one past that turn's own. */
 function nextAgentChain(laneId: string): number {
@@ -13756,8 +13829,13 @@ function burstChain(laneId: string, items: ReadonlyArray<{ messageId?: string; c
 
 /** The task a turn that takes these waiting items is on: the one every
  * agent's message among them, and the turn it goes on from, carries,
- * when they agree. When they do not, none, and the whole chain counts:
- * the stricter reading, which a message naming its task moves on from. */
+ * when they agree. When each carries a task but not the same one (a
+ * coordinator hearing back from two parallel tasks at once), the one
+ * started latest: the turn is that task's next step, and the person's
+ * budget still bounds the whole chain whatever any task is called
+ * (GitHub 596). When any of them carries none, none, and the whole chain
+ * counts: the stricter reading, which a message naming its task moves on
+ * from. */
 function burstTask(laneId: string, items: ReadonlyArray<{ messageId?: string; chain?: number; chainTask?: ChainTask }>, current?: ChainTask, from = 0): ChainTask | undefined {
   if (!burstChain(laneId, items, from)) return undefined;
   const carried = [
@@ -13765,12 +13843,31 @@ function burstTask(laneId: string, items: ReadonlyArray<{ messageId?: string; ch
     ...items.flatMap((item) => (item.chain ? [item.chainTask] : !item.messageId ? [chainTasks.get(laneId)] : [])),
   ];
   const [first] = carried;
-  return first && carried.every((task) => task?.name === first.name && task.from === first.from) ? first : undefined;
+  if (!first || carried.some((task) => !task)) return undefined;
+  if (carried.every((task) => task!.name === first.name && task!.from === first.from)) return first;
+  return carried.reduce((latest, task) => (task!.from > latest!.from ? task : latest), first);
+}
+
+/** The task something an agent sets going (a watcher, a routine, a
+ * job) counts under: the filing turn's own, else one of its own named for
+ * it and starting where that turn stands, so the person's budget across
+ * tasks reaches it as it reaches a handoff (GitHub 596). */
+function filedTask(laneId: string, kind: string, name: string): ChainTask {
+  return chainTasks.get(laneId) ?? { name: `${kind}: ${chainName(name)}`.slice(0, MAX_TASK_NAME_CHARS), from: agentChain.get(laneId) ?? 0 };
+}
+
+/** Whether something an agent set going, at this place in the chain and
+ * on this task, is past a bound: the chain limit, the task's run, or the
+ * person's budget, as a handoff is judged (chainPast). */
+function filedPast(depth: number, task: ChainTask | undefined): boolean {
+  return chainPast(depth, task, agentLimit(), agentBudget()) !== null;
 }
 
 /** Why a routine or a watcher an agent filed skipped this run. */
-function chainHeld(subject: string): string {
-  return chainLimitText(subject, agentLimit());
+function chainHeld(subject: string, depth = 0, task?: ChainTask): string {
+  const bound = chainPast(depth, task, agentLimit(), agentBudget());
+  if (!bound || bound === "limit") return chainLimitText(subject, agentLimit());
+  return chainHoldText(subject, { bound, limit: agentLimit(), budget: agentBudget(), ...(bound === "task" && task ? { task: task.name } : {}) });
 }
 
 /** A chain held at MAX_AGENT_CHAIN, recorded once in the conversation
@@ -15125,7 +15222,7 @@ async function offerJob(jobId: string): Promise<Job | null> {
   const free = enginePauses.any() ? everyone.filter((c) => !pauseHolding(store.bot(c.id)!)) : everyone;
   const agent = nextFor(job, free);
   if (!agent && free.length < everyone.length && nextFor(job, everyone)) jobsPaused.add(job.id);
-  if (chainPastLimit(job.chain ?? 0)) {
+  if (filedPast(job.chain ?? 0, job.chainTask)) {
     const held = jobs.finish(job.id, {
       ok: false,
       result: chainLimitText(`A job offer from the job board to ${chainName(agent?.name ?? "an available agent")} was not delivered.`, agentLimit(), chainExcerpt(job.title, redactSecrets)),
@@ -15148,7 +15245,7 @@ async function offerJob(jobId: string): Promise<Job | null> {
   openJobs.set(laneId, job.id);
   broadcast({ kind: "jobs" });
   broadcast({ kind: "bot", bot: clientBot(store.bot(agent.id)) });
-  await startTurn(agent.id, offerText(job), { taskId: laneId, ...(job.chain ? { chain: job.chain } : {}) }).catch((e) => {
+  await startTurn(agent.id, offerText(job), { taskId: laneId, ...(job.chain ? { chain: job.chain, ...(job.chainTask ? { chainTask: job.chainTask } : {}) } : {}) }).catch((e) => {
     openJobs.delete(laneId);
     jobs.finish(job.id, {
       ok: false,
@@ -16172,7 +16269,7 @@ function closeRun(threadId: string, outcome: { ok: boolean; summary?: string; er
 async function runRoutineNow(routine: Routine, manual: boolean): Promise<void> {
   if (drain.on) throw Object.assign(new Error("Bloks is finishing what is running before it restarts. Run this again once it is back."), { status: 503 });
   // the person running it by hand starts it over (MAX_AGENT_CHAIN)
-  if (routine.chain) routines.patch(routine.id, { chain: undefined });
+  if (routine.chain) routines.patch(routine.id, { chain: undefined, chainTask: undefined });
   // A hand-run is still a run. It is how anybody checks that a
   // routine does what they meant, so it belongs in the history at
   // least as much as the scheduled ones do.
@@ -17407,10 +17504,10 @@ async function runDueRoutines() {
       const laneId = workLaneId(bot.id, routine.thread);
       if (!laneId) continue;
       // A blocked attempt is a record, not a consumed scheduled slot.
-      if (chainPastLimit(routine.chain ?? 0)) {
+      if (filedPast(routine.chain ?? 0, routine.chainTask)) {
         // A one-time routine has no next time to wait for, so the person
         // is told the one way it still runs.
-        const why = chainHeld(`The routine ${chainName(routine.name ?? "without a name")} did not start a scheduled turn for ${chainName(bot.name)}.`)
+        const why = chainHeld(`The routine ${chainName(routine.name ?? "without a name")} did not start a scheduled turn for ${chainName(bot.name)}.`, routine.chain ?? 0, routine.chainTask)
           + (routine.repeat === "once" ? " A one-time routine past its missed-run grace runs only by hand." : "");
         const slot = lastScheduledBefore(routine, now)!;
         if (routines.holdRun(routine.id, slot.getTime(), laneId, why)) {
@@ -17443,7 +17540,7 @@ async function runDueRoutines() {
         taskId: laneId,
         computerOverride: routine.runsOn,
         routine: routineMark(routine, false),
-        ...(routine.chain ? { chain: routine.chain } : {}),
+        ...(routine.chain ? { chain: routine.chain, ...(routine.chainTask ? { chainTask: routine.chainTask } : {}) } : {}),
       }).catch((e) => {
         // it never even started; that is a finished run, not a hung one
         closeRun(laneId, {
@@ -20302,18 +20399,18 @@ function modelProposalsAnswered(laneId: string, botId: string): string | null {
 /** Which conversation an agent may carry out an owner's instruction from:
  * one of its own with the owner, its turn running now, as the owner's
  * turn. Null when it may, or why not. */
-function instructionLaneRefusal(botId: string, laneId: string, seq?: number): string | null {
+function instructionLaneRefusal(botId: string, laneId: string, seq?: number, about: "models" | "hearing" = "models"): string | null {
   const bot = store.bot(botId);
   if (!bot || bot.archivedAt) return "no such agent";
-  if (bot.solo && bot.solo.by !== "owner") return "Only the owner's own agents carry out the owner's instructions about models.";
+  if (bot.solo && bot.solo.by !== "owner") return `Only the owner's own agents carry out the owner's instructions about ${about}.`;
   const lane = bot.tasks.find((t) => t.id === laneId);
   // a member's private conversation and a team one are other people's
   // words too, and a room's are said in front of others
   if (!lane || lane.personId || lane.team || privateTo(laneId) || bloks.bloks.some((b) => b.id === laneId || (b.lanes && Object.values(b.lanes).includes(laneId)))) {
-    return "Only an instruction the owner gave in one of your own conversations with them can change models. Nothing changed.";
+    return `Only an instruction the owner gave in one of your own conversations with them can ${about === "models" ? "change models" : "set up hearing"}. Nothing changed.`;
   }
   if (!lane.busy || (seq !== undefined && laneTurns.get(laneId) !== seq)) return "That turn is over, so nothing changed.";
-  if (!access.runsAsOwner(bot, laneRequester.get(laneId) ?? "")) return "This turn is not the owner's, so it cannot carry out their instructions about models. Nothing changed.";
+  if (!access.runsAsOwner(bot, laneRequester.get(laneId) ?? "")) return `This turn is not the owner's, so it cannot carry out their instructions about ${about}. Nothing changed.`;
   return null;
 }
 
@@ -20353,7 +20450,7 @@ function applyModelInstruction(botId: string, laneId: string, rawId: unknown, se
       ok: false,
       ask: true,
       message: message.id,
-      note: `Nothing changed: the owner's message is not one instruction Bloks can carry out (${parsed.reason}). Ask them in your reply which agents to change and to which model, in one plain sentence.`,
+      note: `Nothing changed: the owner's message is not one instruction Bloks can carry out (${parsed.reason}). If the request is clear in context, use a supported action within the authority already given; check uncertain effects before repeating anything. Otherwise ask only what is unclear. Respect negation, permission denials, limits and owner-only actions.`,
     });
   }
   const world = modelWorld();
@@ -20404,6 +20501,310 @@ function applyModelInstruction(botId: string, laneId: string, rawId: unknown, se
     ...(unverified.length ? { unverified, error: `${unverified.map((u) => u.agent).join(", ")} did not read back as changed; tell the owner to look in those agents' settings.` } : {}),
     note: `Changed as saved: ${done.map((d) => `${d.agent} from ${d.from} to ${d.to}`).join("; ") || "none"}.${skipped.length ? ` Skipped: ${skipped.map((s) => `${s.agent} (${s.why})`).join("; ")}.` : ""} Tell the owner each of these in your reply. Each agent uses its new model from its next turn; a turn running now finishes on the model it started with.`,
   });
+}
+
+// ── hearing set up with a key file (server/hearing-setup.ts) ──────────
+// An agent asks, in a turn answering the owner in a conversation of
+// their own with it, to set up voice transcription with a key file. The
+// server reads none of the owner's words: an agent writes what the owner
+// answers, so words can only ask. Hearing that works stays as it is, a
+// key file approved before and still holding its key is reused, and
+// anything else is a card of the server's own in the conversation,
+// Approve or Decline. Only Approve, from the owner's paired phone or a
+// browser signed in as them, lets Bloks read the file, and then the key
+// goes to OpenAI and nowhere else.
+
+const hearingOffers = new HearingOffers();
+/** The approval being checked with OpenAI now: one at a time. */
+let hearingApplying: string | null = null;
+const HEARING_INSTRUCTION = { cannot: "set up hearing", only: "Only the owner asks for hearing to be set up, in their own conversation with you." };
+const HEARER_NAMES: Record<speech.Hearer, string> = { openai: "OpenAI", elevenlabs: "ElevenLabs", whisper: "a Whisper server of the owner's" };
+const utcDate = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+/** Whether the device or browser that sent an Approve is still the
+ * owner's: asked once the whole request has arrived, before the file is
+ * read, and again just before anything is saved. A paired phone, on the
+ * network or through Bloks Cloud, by its id and token; a browser by its
+ * session, looked up again from the request itself (server/web-door.ts).
+ * Unpairing, pairing anew, signing out or a session running out in
+ * between ends the approval. */
+function approverStill(req: IncomingMessage, caller: { id: string; hash: string; personId?: string } | null, viaWeb: ReturnType<typeof webCallerFor>): () => boolean {
+  if (viaWeb) return () => viaWeb.kind === "owner" && webCallerStill(req);
+  const device = caller && !caller.personId ? { id: caller.id, hash: caller.hash } : null;
+  return () => Boolean(device && pairedDevices().some((d) => d.id === device.id && d.hash === device.hash && !d.personId));
+}
+
+/** A card as the agent is told it: never the key, nor its hash. */
+function offerSaid(offer: HearingOffer): Record<string, unknown> {
+  return {
+    id: offer.id,
+    state: offer.state,
+    file: offer.path,
+    ...(offer.identity.resolved !== offer.path ? { leadsTo: offer.identity.resolved } : {}),
+    ...(offer.outcome ? { outcome: offer.outcome } : {}),
+  };
+}
+
+/** What hears now and whose account pays, in words for the agent. */
+function hearingSaid(granted: speech.GrantRead): Record<string, unknown> {
+  const status = speech.hearingStatus(cfg, granted);
+  const pays = status.engine === "openai"
+    ? { "hearing-file": "an OpenAI key file the owner approved", pasted: "the OpenAI key saved in Settings", environment: "the server's OPENAI_API_KEY", codex: "the Codex sign-in" }[status.openaiSource ?? "hearing-file"]
+    : status.engine === "elevenlabs" ? "the ElevenLabs key saved in Settings"
+    : status.engine === "whisper" ? "nobody: it is the owner's own server"
+    : undefined;
+  return { hearer: status.engine, choice: status.choice, ...(pays ? { pays } : {}) };
+}
+
+/** A card's state in the conversation. Said again freely: it changes
+ * only what has not been said yet. */
+function showHearingOffer(offer: HearingOffer): void {
+  const message = offer.cardMessageId ? store.messagesFor(offer.laneId).find((m) => m.id === offer.cardMessageId) : undefined;
+  const shown = message?.card?.hearingOffer;
+  if (!message || !shown || (shown.state === offer.state && shown.outcome === offer.outcome)) return;
+  const patched = store.patchMessage(offer.laneId, message.id, {
+    card: { ...message.card!, hearingOffer: { ...shown, state: offer.state, ...(offer.outcome ? { outcome: offer.outcome } : {}) } },
+  });
+  if (patched) broadcast({ kind: "message.patch", threadId: offer.laneId, message: patched });
+}
+
+/** What a card this process does not hold says, and the one sentence
+ * that can be said of an Approve pressed on it before. */
+const LOST_CARD = "This request is no longer open: it expired, or Bloks restarted.";
+const LOST_CARD_EARLIER = "Whether an Approve before that got further is not known here: Settings, Voices shows what hearing uses now.";
+
+/** A card this process does not hold, because it expired long ago or
+ * Bloks restarted: it says so, when the answer named it. Only this press
+ * is known here: an Approve before a restart may have got as far as the
+ * save, which Settings shows. */
+function closeLostHearingCard(body: Record<string, unknown>, id: unknown): string {
+  const said = `${LOST_CARD} This press read and changed nothing. ${LOST_CARD_EARLIER}`;
+  const lane = body.lane, at = body.message;
+  if (typeof lane === "string" && typeof at === "string" && typeof id === "string" && store.botByThread(lane)) {
+    const message = store.messagesFor(lane).find((m) => m.id === at);
+    const shown = message?.card?.hearingOffer;
+    if (message && shown?.id === id && (shown.state === "pending" || shown.state === "applying")) {
+      const patched = store.patchMessage(lane, message.id, { card: { ...message.card!, hearingOffer: { ...shown, state: "expired", outcome: said } } });
+      if (patched) broadcast({ kind: "message.patch", threadId: lane, message: patched });
+    }
+  }
+  return said;
+}
+
+/**
+ * An agent's request to set up hearing with a key file, made in its turn
+ * answering the owner (`bloks hearing setup --file`). The owner's message
+ * is found and checked as theirs, but its words are not read: they give
+ * no consent here. Hearing that works stays as it is; a key file the
+ * owner approved, still holding the key they approved, is reused as it
+ * is; otherwise the server's own card, once the file is one a key may be
+ * in. Kept on the message, so a second call answers the same and does
+ * nothing again.
+ */
+async function setupHearing(botId: string, laneId: string, rawId: unknown, rawFile: unknown, seq?: number, extra: string[] = []): Promise<{ status: number; body: Record<string, unknown> }> {
+  // nowhere to read a key file: said first, before anything is looked at
+  if (!keysFileSupported()) return { status: 409, body: { error: NOT_HERE } };
+  const refused = instructionLaneRefusal(botId, laneId, seq, "hearing");
+  if (refused) return { status: 403, body: { error: refused } };
+  // the newest words here are the owner's own: their words are not read,
+  // so a turn another agent, a routine or a notice started cannot ask on
+  // the strength of something the owner said before it
+  const lastSaid = store.messagesFor(laneId).filter((m) => m.role === "user" && !m.queued && !m.unsent).at(-1);
+  if (!lastSaid || notOwners(lastSaid)) {
+    return { status: 403, body: { error: "Only a turn answering the owner's own message can ask for hearing to be set up, and the newest message here is not theirs. Nothing changed." } };
+  }
+  if (rawId !== undefined && rawId !== null && (typeof rawId !== "string" || !/^[\w-]{1,80}$/.test(rawId))) {
+    return { status: 400, body: { error: "A message id is letters, digits, - and _." } };
+  }
+  const checked = instructionMessage(store.messagesFor(laneId), typeof rawId === "string" && rawId ? rawId : undefined, Date.now(), turnStarted.get(laneId), HEARING_INSTRUCTION);
+  if (!checked.ok) return { status: checked.status, body: { error: checked.error } };
+  const message = checked.message;
+  const ignored = extra.length ? { ignored: extra, ignoredNote: "Only the message id and the file are read." } : {};
+  if (message.hearingInstruction) {
+    // once per message: the first answer again, and where its card is now
+    const was = message.hearingInstruction;
+    const offer = was.offer ? hearingOffers.get(was.offer) : undefined;
+    const now = offer ? { offer: offerSaid(offer) } : was.offer ? { offer: { id: was.offer, state: "ended", outcome: `${LOST_CARD} ${LOST_CARD_EARLIER}` } } : {};
+    return {
+      status: was.status,
+      body: { ...was.result, ...now, again: true, note: `Bloks answered this message already, at ${new Date(was.at).toISOString()}, and did nothing again now. What it said then: ${String(was.result.note ?? "")}`.trim(), ...ignored },
+    };
+  }
+  if (restoreUnderWay()) return { status: 409, body: { error: "A restore is under way, so nothing changed. Run this again once it is done." } };
+  const named = checkSourcePath(rawFile);
+  if (!named.ok) return { status: 400, body: { error: named.error } };
+  // the file, by its metadata alone: nothing in it is read
+  const look = lookAtKeyFile(named.path);
+  if (!look.ok) return { status: 422, body: { error: look.error } };
+  const keep = (status: number, result: Record<string, unknown>, offer?: HearingOffer) => {
+    const patched = store.patchMessage(laneId, message.id, { hearingInstruction: { botId, at: Date.now(), status, result, ...(offer ? { offer: offer.id } : {}) } }, { durable: true });
+    if (patched) broadcast({ kind: "message.patch", threadId: laneId, message: patched });
+    return { status, body: { ...result, ...(offer ? { offer: offerSaid(offer) } : {}), ...ignored } };
+  };
+  const approved = cfg.speech?.hearingKey?.source === "path" ? cfg.speech.hearingKey : undefined;
+  const sameAsApproved = approved?.id === fileId(look.identity.resolved);
+  // the approved key file, if there is one, read once for this request
+  const granted = speech.pathGrantKey(cfg);
+  if (sameAsApproved && granted?.state === "ok") {
+    // reused within the yes the owner gave: no card, and nothing changes
+    return keep(200, speech.hearingChoice(cfg) === "openai"
+      ? { ok: true, configured: true, ...hearingSaid(granted), message: message.id, note: `Nothing changed: hearing already uses OpenAI with the key in ${granted.label}, which the owner approved on ${utcDate(granted.at)}. Bloks read that file only to check it still holds the approved key, sent nothing and showed no new card. Tell them.` }
+      : { ok: false, approved: true, ...hearingSaid(granted), message: message.id, note: `Nothing changed: the key in ${granted.label} is approved for hearing, but OpenAI is not selected for hearing. Tell the owner they select OpenAI for hearing in Settings, Voices.` });
+  }
+  if (sameAsApproved && granted && granted.state !== "changed") {
+    return keep(200, {
+      ok: false,
+      unavailable: true,
+      message: message.id,
+      note: `Nothing changed: the key file the owner approved, ${granted.label}, cannot be used now: ${granted.state === "unsafe" ? "someone other than the user Bloks runs as can change it" : "it cannot be read, or holds no OPENAI_API_KEY line"}. Bloks uses it again by itself once it is safe and holds the key they approved, and never another key in its place. Tell the owner.`,
+    });
+  }
+  const engine = speech.hearer(cfg, granted);
+  if (engine) {
+    // what is set up stays as it is, billing source and all
+    return keep(200, {
+      ok: true,
+      configured: true,
+      ...hearingSaid(granted),
+      message: message.id,
+      note: `Nothing changed: hearing already works, with ${HEARER_NAMES[engine]}. Bloks sent nothing to check it just now; a recording that fails says why. Tell the owner; they change it in Settings, Voices.`,
+    });
+  }
+  if (hearingOffers.openIn(laneId)?.state === "applying") {
+    return { status: 409, body: { error: "The owner's Approve of the last card here is being checked with OpenAI now. Run this again in a moment." } };
+  }
+  const bot = store.bot(botId)!;
+  const now = Date.now();
+  const offer: HearingOffer = {
+    id: randomUUID(),
+    botId,
+    laneId,
+    instructionId: message.id,
+    createdAt: now,
+    expiresAt: now + OFFER_TTL_MS,
+    epoch: hearingOffers.epoch,
+    state: "pending",
+    progress: "none",
+    path: named.path,
+    identity: look.identity,
+    changedAt: look.changedAt,
+    ...(sameAsApproved && granted?.state === "changed" ? { changedSince: granted.at } : {}),
+  };
+  for (const ended of hearingOffers.add(offer)) showHearingOffer(ended);
+  const text = hearingOfferText(offer);
+  const leadsTo = look.identity.resolved !== named.path ? look.identity.resolved : undefined;
+  const card = store.appendMessage(laneId, {
+    role: "bot",
+    kind: "options",
+    card: { title: OFFER_TITLE, subtitle: text, options: [], hearingOffer: { id: offer.id, laneId, agentName: bot.name, path: named.path, ...(leadsTo ? { resolved: leadsTo } : {}), text, state: "pending" } },
+  });
+  offer.cardMessageId = card.id;
+  broadcast({ kind: "message", threadId: laneId, message: card });
+  store.markLane(botId, laneId, true);
+  broadcast({ kind: "bot", bot: clientBot(store.bot(botId)) });
+  return keep(200, {
+    ok: false,
+    waiting: true,
+    message: message.id,
+    note: `Nothing changed yet, and nothing was sent. Bloks put its own card in this conversation asking the owner to approve the key in ${named.path}${leadsTo ? ` (which leads to ${leadsTo})` : ""} for hearing. ${WHERE_TO_APPROVE} Tell them the card is there and where they can approve it; hearing is set up only if they approve it there, and no reply in words sets it up. \`bloks hearing setup --message ${message.id}\` shows where it stands.`,
+  }, offer);
+}
+
+/**
+ * The owner's Approve: the file shown on the card found again and read
+ * once, its key checked with OpenAI's own endpoint, and only then, if the
+ * device or browser that approved is still the owner's, nothing ended the
+ * card, the two settings it writes have not moved and the file is still
+ * the one shown, the key's hash and the file are saved with OpenAI
+ * selected for hearing, in one write. One approval at a time.
+ */
+async function approveHearingOffer(offer: HearingOffer, stillAuthorized: () => boolean): Promise<{ status: number; body: Record<string, unknown> }> {
+  const current = () => {
+    try {
+      return stillAuthorized();
+    } catch {
+      return false;
+    }
+  };
+  // the whole request is here: the device or browser that sent it, again
+  if (!current()) return { status: 403, body: { ok: false, error: "This device or browser is no longer signed in to Bloks as you, so nothing was read or changed.", offer: offerSaid(offer) } };
+  if (offer.state !== "pending") {
+    showHearingOffer(offer);
+    return { status: 409, body: { ok: false, error: offer.state === "applying" ? "This request is being checked with OpenAI now." : (offer.outcome ?? "This request has closed."), offer: offerSaid(offer) } };
+  }
+  if (hearingApplying) {
+    return { status: 409, body: { ok: false, error: "Another hearing setup is being checked with OpenAI at this moment, so nothing was read. Approve this again in a moment.", offer: offerSaid(offer) } };
+  }
+  // `whole`: `why` says itself what was sent and saved
+  const end = (state: OfferState, why: string, status: number, whole = state === "approved") => {
+    hearingOffers.settle(offer, state, whole ? why : endedText(offer, why));
+    showHearingOffer(offer);
+    return { status, body: { ok: state === "approved", offer: offerSaid(offer), ...(state === "approved" ? {} : { error: offer.outcome }) } };
+  };
+  if (offer.epoch !== hearingOffers.epoch || restoreUnderWay()) return end("revoked", "Settings for hearing changed after this request was shown.", 409);
+  // what the approval writes over, as it was when the owner pressed it
+  const basis = hearingBasis(cfg.speech as Record<string, unknown> | undefined);
+  hearingApplying = offer.id;
+  offer.state = "applying";
+  showHearingOffer(offer);
+  try {
+    // the file shown, and only it: checked before anything of it is read
+    const read = readKeyFile(offer.path, { identity: offer.identity });
+    if (read.read) offer.progress = "read";
+    if (read.state !== "ok") {
+      return end("failed", read.state === "missing"
+        ? read.read ? `${offer.path} has no OPENAI_API_KEY line Bloks can use.` : `Bloks could not open ${offer.path}.`
+        : "The file changed after this request was shown, so Bloks did not use it. Ask the agent for a new one.", 409);
+    }
+    offer.progress = "sending";
+    const check = await checkWithOpenAI(read.key);
+    // an answer shows the key reached OpenAI; a request that failed shows
+    // only that it may have
+    if (check.ok || check.status !== undefined) offer.progress = "sent";
+    // ended while OpenAI answered (Decline, Remove, a restore or a key
+    // saved in Settings), and its ending already says what was sent
+    if (offer.state !== "applying") return { status: 409, body: { ok: false, error: offer.outcome ?? "This request closed while the key was checked.", offer: offerSaid(offer) } };
+    if (!check.ok) return end("failed", `Not set up: ${check.why}.`, check.rejected ? 422 : 502);
+    // checked again as things are now
+    if (offer.epoch !== hearingOffers.epoch || restoreUnderWay()) return end("revoked", "Settings for hearing changed while the key was checked.", 409);
+    if (hearingBasis(cfg.speech as Record<string, unknown> | undefined) !== basis) return end("failed", "Hearing settings changed while the key was checked.", 409);
+    if (!current()) return end("failed", "The device or browser that approved this stopped being signed in to Bloks as you while the key was checked.", 403);
+    const late = lookAtKeyFile(offer.path);
+    if (!late.ok || !sameFile(late.identity, offer.identity)) return end("failed", "The file changed while the key was checked, so it was not approved. Ask the agent for a new one.", 409);
+    const label = keysFileLabel(offer.identity.resolved);
+    const agentName = store.bot(offer.botId)?.name;
+    const at = Date.now();
+    try {
+      Object.assign(cfg, saveConfig({
+        speech: { hearing: "openai", hearingKey: { source: "path", id: fileId(offer.identity.resolved), label, at, path: offer.path, keyHash: keyHash(read.key), origin: OPENAI_ORIGIN, ...(agentName ? { by: agentName } : {}) } },
+      }));
+    } catch {
+      return end("failed", "Bloks could not save the setting.", 500);
+    }
+    record({ at: Date.now(), kind: "settings.changed", actor: "you", summary: `Hearing: OpenAI, with the key in ${label}, as you approved${agentName ? ` for ${agentName}` : ""}`, detail: { file: label } });
+    // read back as saved, with the file as this request read it: one
+    // read per request
+    const status = configStatus({ state: "ok", key: read.key, label, at });
+    broadcast({ kind: "config", ...status });
+    return status.speech.hearing.engine === "openai" && status.speech.hearingKey?.source === "path" && status.speech.hearingKey.found
+      ? end("approved", `Set up: hearing uses OpenAI with the key in ${label}. OpenAI listed models for this key; the first recording shows whether it can transcribe.`, 200)
+      : end("failed", `Saved after OpenAI listed models for this key, but hearing does not read back as OpenAI with the key in ${label}. Look in Settings, Voices.`, 500, true);
+  } finally {
+    if (hearingApplying === offer.id) hearingApplying = null;
+  }
+}
+
+/** The owner's Decline, while the card waits or while its key is being
+ * checked: nothing is saved, and its ending says what had been read or
+ * sent by then. */
+function declineHearingOffer(offer: HearingOffer): { status: number; body: Record<string, unknown> } {
+  if (offer.state !== "pending" && offer.state !== "applying") {
+    showHearingOffer(offer);
+    return { status: 409, body: { ok: false, error: offer.outcome ?? "This request has closed.", offer: offerSaid(offer) } };
+  }
+  hearingOffers.settle(offer, "declined", endedText(offer, offer.state === "applying" ? "You declined it while the key was being checked." : "Declined."));
+  showHearingOffer(offer);
+  return { status: 200, body: { ok: true, offer: offerSaid(offer) } };
 }
 
 // ── a new skill an agent asks for (server/skill-requests.ts) ──────────
@@ -24257,13 +24658,15 @@ function agentNamed(asked: unknown): BotRecord | null {
 }
 
 // ── reacting to changed settings ──────────────────────────────────────
-function configStatus() {
+/** `granted`: the approved key file as the calling request read it, so
+ * it is not read again. */
+function configStatus(granted?: speech.GrantRead) {
   return {
     codex: { speed: resolveCodexSpeed(cfg).default },
     opencode: { isolated: cfg.opencode?.isolated === true },
     xai: { configured: Boolean(cfg.xai?.key) },
     composio: { configured: Boolean(cfg.composio?.key), apiKeyConfigured: Boolean(cfg.composio?.apiKey) },
-    speech: speech.speechConfigured(cfg),
+    speech: speech.speechConfigured(cfg, granted),
     box: { configured: Boolean(cfg.box?.token) },
     // not secrets, the settings fields prefill from them; the name is
     // empty until the person gives one (server/owner-name.ts)
@@ -24292,7 +24695,7 @@ function configStatus() {
     // on unless turned off: each agent's memory tidied once a night
     memory: { tidy: cfg.memory?.tidy !== false },
     // the budget across separate tasks is null until the person allows one
-    agents: { turnLimit: agentLimit(), taskBudget: agentBudget() },
+    agents: { turnLimit: agentLimit(), taskBudget: agentBudget(), turnChanges: turnChangesNow() },
     // on unless turned off, and who leads incidents (server/incidents.ts)
     incidents: deskStatus(),
     // what happens to words sent mid-turn, for agents that have not chosen
@@ -25763,6 +26166,7 @@ const passphraseIn = (body: Record<string, unknown>) =>
  */
 async function runRestore(file: string, passphrase: string | undefined, drainMs: number) {
   const progress = restoring!;
+  for (const ended of hearingOffers.revokeAll("A restore began, so this request closed.")) showHearingOffer(ended);
   try {
     drain.start(drainMs);
     armDrainLapse();
@@ -27051,8 +27455,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       if (direct && direct[1] !== asAgent.botId) reservedDirect = true;
       else return json(res, 429, {
         error: asAgent.report
-          ? "this turn has made its twelve changes and sent its one kept-back message. Finish up and say what you did in your reply."
-          : "this turn has made its twelve changes. One direct message to another agent remains, kept back so you can say what you did.",
+          ? `this turn has made its ${changesInWords(asAgent.budget)} changes. ${keptBackStatus(asAgent.report)} Retry the original with the same words and destination to check its receipt; do not send a replacement. Finish up and say what you did in your reply.`
+          : `this turn has made its ${changesInWords(asAgent.budget)} changes. One direct message to another agent remains, kept back so you can say what you did.`,
       });
     }
   }
@@ -28377,7 +28781,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         // The omitted selector is stable, even if General or lane state changes.
         const identity = JSON.stringify([m[1], text, requestedTask ?? null, replyTo ?? null, now, ...(named.name ? [named.name] : [])]);
         if (asAgent.report) {
-          if (asAgent.report.identity !== identity) return json(res, 429, { error: keptBackRefusal(asAgent.report) });
+          if (asAgent.report.identity !== identity) return json(res, 429, { error: keptBackRefusal(asAgent.report, asAgent.budget) });
           const receipt = asAgent.report.response;
           return json(res, receipt.status, receipt.body);
         }
@@ -28639,9 +29043,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       if (asAgent) return json(res, 403, { error: "that is the person's" });
       const type = String(req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
       if (!type.startsWith("audio/")) return json(res, 415, { error: "send the recording as audio" });
-      if (!speech.hearer(cfg)) {
+      // an approved key file, looked at once for whether to take the
+      // recording at all; hear() reads it again, once, for the recording
+      // itself, so a change while it uploads still counts
+      const granted = speech.pathGrantKey(cfg);
+      if (!speech.hearer(cfg, granted)) {
         req.resume();
-        return json(res, 409, { error: speech.nobodyHears(cfg), code: "no-hearing" });
+        return json(res, 409, { error: speech.nobodyHears(cfg, granted), code: "no-hearing" });
       }
       let bytes: Buffer;
       try {
@@ -28667,21 +29075,44 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
     // agent's credential, and never the server's local key, which any
     // process of this account can read (server/local-key.ts). Taking it
     // back only narrows what Bloks may do, so the local key may do that.
-    if (path === "/api/speech/hearing-key" && (method === "PUT" || method === "DELETE")) {
+    // Decline on a card an agent's request made has a route of its own,
+    // named by the card, so a Decline whose body is lost or garbled can
+    // never read as Remove.
+    const declining = method === "DELETE" ? /^\/api\/speech\/hearing-key\/offers\/([^/]*)$/.exec(path) : null;
+    if ((path === "/api/speech/hearing-key" && (method === "PUT" || method === "DELETE")) || declining) {
       if (asAgent || namesMember()) return json(res, 403, { error: "that is the person's" });
       if (!local && !ownerDevice) return json(res, 403, { error: "that is the person's" });
       if (method === "DELETE" && !ownerDevice && !(local && LOCAL_KEY !== null && carriesLocalKey(req, LOCAL_KEY))) {
         return json(res, 403, { error: "Only you can stop using this key." });
       }
+      if (declining) {
+        // nothing in a body is read: the card and its place are all in
+        // the address
+        const id = declining[1];
+        if (!/^[\w-]{1,80}$/.test(id)) return json(res, 400, { error: "That is not a card's id. Nothing changed." });
+        const offer = hearingOffers.get(id);
+        if (!offer) return json(res, 410, { error: closeLostHearingCard({ lane: url.searchParams.get("lane"), message: url.searchParams.get("message") }, id) });
+        const done = declineHearingOffer(offer);
+        return json(res, done.status, done.body);
+      }
       if (method === "PUT") {
         if (!ownerDevice || req.headers["x-bloks-local"] !== undefined) {
           return json(res, 403, {
-            error: "Only you can allow this, in Settings, Voices, from Bloks on your phone or in a browser you signed in to it with.",
+            error: "Only you can allow this, from Bloks on a paired phone or in a browser signed in to Bloks. The Bloks window on this computer cannot.",
           });
         }
         const body = await readBody(req);
         if (!(speech.HEARING_KEY_SOURCES as readonly unknown[]).includes(body.source) || typeof body.id !== "string") {
           return json(res, 400, { error: `source is one of ${speech.HEARING_KEY_SOURCES.join(", ")}` });
+        }
+        // Approve on the card an agent's request made (server/hearing-setup.ts)
+        if (body.source === "path") {
+          const offer = hearingOffers.get(body.id);
+          if (!offer) return json(res, 410, { error: closeLostHearingCard(body, body.id) });
+          // the device or browser that pressed it, asked again now the
+          // whole request is here, and before anything is saved
+          const done = await approveHearingOffer(offer, approverStill(req, caller, viaWeb));
+          return json(res, done.status, done.body);
         }
         const offer = speech.hearingKeyStatus(cfg).hearingKeyOffer;
         if (!offer || offer.id !== body.id) {
@@ -28689,9 +29120,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         }
         Object.assign(cfg, saveConfig({ speech: { hearingKey: { source: "file", id: offer.id, label: offer.label, at: Date.now() } } }));
         record({ at: Date.now(), kind: "settings.changed", actor: "you", summary: "Hearing: may use the OpenAI key in the keys file" });
-      } else if (cfg.speech?.hearingKey) {
-        Object.assign(cfg, saveConfig({ speech: { hearingKey: undefined } }));
-        record({ at: Date.now(), kind: "settings.changed", actor: "you", summary: "Hearing: no longer uses the OpenAI key in the keys file" });
+      } else {
+        // Remove, as Settings sends it: with no body. One that comes with
+        // a body, whole, cut short or garbled, as a Decline once did,
+        // changes nothing.
+        const sent = await readBytes(req, 4096).catch(() => null);
+        if (!sent || sent.length) return json(res, 400, { error: "Remove takes no body, so nothing changed. A card's Decline has an address of its own." });
+        // Removed: every card still open ends, and an approval being
+        // checked writes nothing
+        for (const ended of hearingOffers.revokeAll("The key for hearing was removed in Settings, so this request closed.")) showHearingOffer(ended);
+        const was = cfg.speech?.hearingKey;
+        if (was) {
+          Object.assign(cfg, saveConfig({ speech: { hearingKey: undefined } }));
+          record({ at: Date.now(), kind: "settings.changed", actor: "you", summary: was.source === "path" ? `Hearing: no longer uses the OpenAI key in ${was.label}` : "Hearing: no longer uses the OpenAI key in the keys file" });
+        }
       }
       const status = configStatus();
       broadcast({ kind: "config", ...status });
@@ -30497,6 +30939,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       return json(res, 200, { ok: true, topics: workspace.listMemoryTopics(m[1]) });
     }
 
+    // ── the Library and its canvases (server/library-routes.ts) ──
+    // The owner's, from this computer or a device of their own, and an
+    // agent's on the few routes its rule list names (reading the Library,
+    // reading and adding to a canvas); never a member's.
+    if (path === "/api/library" || path.startsWith("/api/library/") || path === "/api/canvases" || path.startsWith("/api/canvases/")) {
+      if (!asAgent && (local ? namesMember() : !ownerDevice)) return json(res, 403, { error: "the Library is the owner's" });
+      const answered = await libraryRoute(method, path, url, (max) => readBody(req, max), (max) => readBytes(req, max), libraryDeps(asAgent ? { botId: asAgent.botId } : null));
+      if (answered && "bytes" in answered) {
+        res.writeHead(answered.status, { ...answered.headers, "content-length": String(answered.bytes.length) });
+        return void res.end(answered.bytes);
+      }
+      if (answered) return json(res, answered.status, answered.body);
+    }
+
     // ── notes pinned to a place in a deliverable ──
     // Ahead of the artifact route below, which matches anything after
     // the name and would otherwise swallow these.
@@ -31101,6 +31557,23 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       const fresh = store.bot(bot.id)!;
       broadcast({ kind: "bot", bot: clientBot(fresh) });
       return json(res, 201, { bot: { ...clientBot(fresh), ...laneFor(task.id) }, seq: frameSeq });
+    }
+    // A team agent's shared conversation, brought back. Before 3.2.16 its
+    // tab could be closed, which deleted it, and it is only ever made when
+    // someone opens it, so an owner who had closed it had no way to open
+    // it again (GitHub 567). The person's to ask for, never an agent's.
+    m = path.match(/^\/api\/bots\/([\w-]+)\/team$/);
+    if (m && method === "POST") {
+      if (asAgent) return json(res, 403, { error: "the team conversation is the person's to open" });
+      const bot = store.bot(m[1]);
+      if (!bot) return json(res, 404, { error: "no such agent" });
+      if (bot.archivedAt) return json(res, 409, { error: `${bot.name} is archived. Restore it first.` });
+      if (bot.solo) return json(res, 409, { error: `${bot.name} is kept to one person, so it has no team conversation.` });
+      const lane = store.teamLane(bot.id);
+      if (!lane) return json(res, 404, { error: "no such agent" });
+      const fresh = store.bot(bot.id)!;
+      broadcast({ kind: "bot", bot: clientBot(fresh) });
+      return json(res, 200, { bot: { ...clientBot(fresh), ...laneFor(lane.id) }, taskId: lane.id, seq: frameSeq });
     }
     m = path.match(/^\/api\/bots\/([\w-]+)\/tasks\/([\w-]+)\/activate$/);
     if (m && method === "POST") {
@@ -33753,8 +34226,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         ...made,
         createdAt: Date.now(),
         fires: [],
-        // filed from an agent's turn, its turns go on from that one's place
-        ...(asAgent ? { chain: nextAgentChain(asAgent.taskId) } : {}),
+        // filed from an agent's turn, its turns go on from that one's place,
+        // on that turn's task or one of the watcher's own (GitHub 596)
+        ...(asAgent ? { chain: nextAgentChain(asAgent.taskId), chainTask: filedTask(asAgent.taskId, "watcher", made.name ?? "") } : {}),
       };
       // A check runs a command with nobody watching. The person filing one
       // has approved it by writing it; an agent's waits for the person,
@@ -33885,10 +34359,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       if (canRun && !couldRun) w.lastError = undefined;
       // the person changing it has had their say; an agent changing it
       // carries its own turn's place (MAX_AGENT_CHAIN)
-      const wasHeld = chainPastLimit(w.chain ?? 0);
-      if (asAgent) w.chain = nextAgentChain(asAgent.taskId);
-      else delete w.chain;
-      if (wasHeld && !(chainPastLimit(w.chain ?? 0))) w.lastError = undefined;
+      const wasHeld = filedPast(w.chain ?? 0, w.chainTask);
+      if (asAgent) {
+        w.chain = nextAgentChain(asAgent.taskId);
+        w.chainTask = filedTask(asAgent.taskId, "watcher", w.name);
+      } else {
+        delete w.chain;
+        delete w.chainTask;
+      }
+      if (wasHeld && !filedPast(w.chain ?? 0, w.chainTask)) w.lastError = undefined;
       // Changed is had a say: one stopped for failing looks again on its
       // schedule, its count started over (countLook).
       if (w.failing || w.failures) {
@@ -33917,6 +34396,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       // the person looking by hand starts it over (MAX_AGENT_CHAIN)
       if (!asAgent && w.chain) {
         delete w.chain;
+        delete w.chainTask;
         saveWatchers();
       }
       return json(res, 200, await checkWatcher(w.id, true));
@@ -33966,6 +34446,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       }
       // the person's yes is a say of their own (MAX_AGENT_CHAIN)
       delete w.chain;
+      delete w.chainTask;
       settleAppCard(proposal, "Start watching");
       saveWatchers();
       syncAppDelivery();
@@ -35152,7 +35633,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       // wherever `say` to that agent would be held by the registry
       const across = hierarchyRefusal(sender, recipient, asAgent.taskId);
       if (across) return json(res, 403, { error: across });
-      const chain = chainFrom(sender, asAgent.taskId);
+      // A tab is a separate piece of work, so it is a task of its own
+      // (GitHub 596): the one it names, else its title. Its count starts
+      // here, and the person's budget across tasks still bounds the chain.
+      const namedTask = taskName(body.task);
+      if (namedTask.error) return json(res, 400, { error: namedTask.error });
+      const asTitle = typeof body.title === "string" ? taskName(body.title.replace(/\s+/g, " ").slice(0, MAX_TASK_NAME_CHARS)) : {};
+      const chain = chainFrom(sender, asAgent.taskId, namedTask.name ?? asTitle.name);
       // Refused before anything is made, and as `say` refuses, so a
       // refusal never leaves an empty tab behind. Held at the chain limit,
       // the words wait where `say`'s would have: the agent's first
@@ -35490,6 +35977,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       const done = applyModelInstruction(asAgent.botId, asAgent.taskId, body.message, asAgent.seq, Object.keys(body).filter((k) => k !== "message"));
       return json(res, done.status, done.body);
     }
+    // An agent's request, in a turn answering the owner, to set up hearing
+    // with a key file (server/hearing-setup.ts): the agent names the file,
+    // and the owner decides on the server's own card.
+    if (method === "POST" && path === "/api/agent/hearing/setup") {
+      if (!asAgent) return json(res, 401, { error: "no agent credential on this request" });
+      if (asAgent.reply || asAgent.messenger) return json(res, 403, { error: "This turn is not the owner's, so it cannot carry out their instructions about hearing. Nothing changed." });
+      const body = await readBody(req).catch(() => ({}) as Record<string, unknown>);
+      const done = await setupHearing(asAgent.botId, asAgent.taskId, body.message, body.file, asAgent.seq, Object.keys(body).filter((k) => k !== "message" && k !== "file"));
+      return json(res, done.status, done.body);
+    }
     m = path.match(/^\/api\/agent\/models\/proposals\/([\w-]+)$/);
     if (m && method === "GET") {
       if (!asAgent) return json(res, 401, { error: "no agent credential on this request" });
@@ -35627,7 +36124,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       if (!title && !brief) return json(res, 400, { error: "a job needs something to do" });
       // posted from an agent's turn, its taker's turn is one more in that chain
       const chain = asAgent ? nextAgentChain(asAgent.taskId) : undefined;
-      const job = jobs.post({ title: title || brief.slice(0, 80), brief: brief || title, now: Date.now(), chain });
+      const chainTask = asAgent ? filedTask(asAgent.taskId, "job", title || brief) : undefined;
+      const job = jobs.post({ title: title || brief.slice(0, 80), brief: brief || title, now: Date.now(), chain, chainTask });
       record({
         at: Date.now(),
         kind: "job.posted",
@@ -37162,7 +37660,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       const untopic = clean.topicId ? scheduledTopic(bloks.get(clean.targetId)?.topics, clean.topicId) : null;
       if (untopic && !untopic.ok) return json(res, 400, { error: `this routine cannot post there: ${untopic.error}` });
       // filed from an agent's turn, its turns go on from that one's place
-      const routine = routines.create({ ...clean, ...(asAgent ? { chain: nextAgentChain(asAgent.taskId) } : {}) });
+      const routine = routines.create({ ...clean, ...(asAgent ? { chain: nextAgentChain(asAgent.taskId), chainTask: filedTask(asAgent.taskId, "routine", String(clean.name ?? clean.prompt ?? "")) } : {}) });
       if (!routine) return json(res, 507, { error: `you can have at most ${MAX_ROUTINES} routines` });
       broadcast({ kind: "routines" });
       return json(res, 201, { routine: { ...routine, summary: describeRoutine(routine) } });
@@ -37493,13 +37991,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       // each checked before anything is written.
       if (body.agents !== undefined && (
         !isRecord(body.agents) ||
-        (body.agents.turnLimit === undefined && body.agents.taskBudget === undefined) ||
+        (body.agents.turnLimit === undefined && body.agents.taskBudget === undefined && body.agents.turnChanges === undefined) ||
         (body.agents.turnLimit !== undefined && !validTurnLimit(body.agents.turnLimit))
       )) {
         return json(res, 400, { error: `agents.turnLimit must be a whole number from ${MIN_AGENT_CHAIN_LIMIT} to ${MAX_AGENT_CHAIN_LIMIT}` });
       }
       if (isRecord(body.agents) && body.agents.taskBudget !== undefined && !validTaskBudget(body.agents.taskBudget)) {
         return json(res, 400, { error: `agents.taskBudget must be a whole number from ${MIN_TASK_BUDGET} to ${MAX_TASK_BUDGET}, or null for none` });
+      }
+      // The changes a turn of the owner's own agents may make: one of two
+      // numbers, never anything in between or past them.
+      if (isRecord(body.agents) && body.agents.turnChanges !== undefined && !validTurnChanges(body.agents.turnChanges)) {
+        return json(res, 400, { error: "agents.turnChanges must be 12 or 24" });
       }
       // The incident desk: a switch, and who leads, which has to be
       // someone who is here or one of the two words.
@@ -37627,10 +38130,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         }
       }
       if (isRecord(body.agents)) {
-        const { turnLimit, taskBudget } = body.agents;
+        const { turnLimit, taskBudget, turnChanges } = body.agents;
         Object.assign(cfg, saveConfig({ agents: {
           ...(turnLimit !== undefined ? { turnLimit: turnLimit as number } : {}),
           ...(taskBudget !== undefined ? { taskBudget: taskBudget as number | null } : {}),
+          ...(turnChanges !== undefined ? { turnChanges: turnChanges as number } : {}),
         } }));
         wroteSomething = true;
       }
@@ -37783,6 +38287,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       if (!Object.keys(patch).length && !wroteSomething) {
         return json(res, 400, { error: "nothing to save" });
       }
+      // A pasted OpenAI key, saved, is the owner's newer choice of key: an
+      // approved key file for hearing goes in the same write, and once it
+      // is saved, every card about one ends. Removing that key later
+      // brings nothing back (server/hearing-setup.ts).
+      const pastedKey = typeof (patch.speech as { openaiKey?: unknown } | undefined)?.openaiKey === "string" && (patch.speech as { openaiKey: string }).openaiKey !== "";
       // A Composio key is probed before it is believed. Saving a bad key
       // used to light the row green anyway, and "Connected" must mean
       // Composio said yes, not "a string was stored". A definite refusal
@@ -37801,7 +38310,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
           return json(res, 400, { error: "Composio didn't accept that API key" });
         }
       }
+      // which key file goes, looked at only now, after anything above
+      // waited, so one approved in the meantime goes too
+      const retiredFile = pastedKey && cfg.speech?.hearingKey?.source === "path" ? cfg.speech.hearingKey : undefined;
+      if (retiredFile) patch.speech = { ...(patch.speech as object), hearingKey: undefined };
       Object.assign(cfg, saveConfig(patch));
+      if (pastedKey) {
+        for (const ended of hearingOffers.revokeAll("An OpenAI key saved in Settings, Voices replaced this request.")) showHearingOffer(ended);
+        if (retiredFile) record({ at: Date.now(), kind: "settings.changed", actor: "you", summary: `Hearing: no longer uses the OpenAI key in ${retiredFile.label}; the key saved in Settings replaced it` });
+      }
       // Only a section instanceConfigs builds engines from is worth the
       // reload, because a reload cuts off the turns of every engine it
       // rebuilds: these two reach the environment of all of them, and

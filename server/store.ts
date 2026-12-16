@@ -133,6 +133,11 @@ export interface OptionCardData {
    * use it (server/skill-requests.ts): answered through its own route,
    * and added only on the person's Add. */
   skillRequest?: import("./skill-requests.ts").SkillRequestCard;
+  /** Present when an agent asked to set up hearing with a key file
+   * (server/hearing-setup.ts): the server's own card, every word of it,
+   * with the path proposed and the file it leads to when that differs,
+   * answered by the owner alone from a device of theirs. */
+  hearingOffer?: { id: string; laneId: string; agentName: string; path: string; resolved?: string; text: string; state: import("./hearing-setup.ts").OfferState; outcome?: string };
   /** Present when a lead has proposed hiring a team (server/teams.ts). */
   team?: {
     room: string;
@@ -291,6 +296,10 @@ export interface Message {
    * second call answers this again and changes nothing. Never read from a
    * client body. */
   modelInstruction?: { botId: string; at: number; status: number; result: Record<string, unknown> };
+  /** The same for an agent's request to set up hearing, made in a turn
+   * answering this message (server/hearing-setup.ts), with the card it
+   * led to, if any. */
+  hearingInstruction?: { botId: string; at: number; status: number; result: Record<string, unknown>; offer?: string };
   /** Which person wrote a user message in a shared room: a person id from
    * server/people.ts. Absent means the owner, which is every message
    * written before rooms could be shared. */

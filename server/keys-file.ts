@@ -45,6 +45,12 @@ export function keyIn(text: string, name: string): string | null {
 
 export interface KeysFileSnapshot { id: string; label: string; key: string }
 
+/** Whether this server can read a key file at all: only where the opened
+ * file's own path can be read back through procfs (see below). */
+export function keysFileSupported(): boolean {
+  return process.platform === "linux";
+}
+
 /**
  * Take one bounded snapshot of the currently configured, qualified source.
  * The source ID is independent of file content and inode, so a complete
@@ -57,7 +63,7 @@ export function keysFileSnapshot(path = keysFilePath(), beforeOpen?: () => void)
   // Linux gives the actual opened path through procfs, even if a parent was
   // retargeted after realpath(). Without that check a path race can read a
   // different source under the approved identity. Fail closed elsewhere.
-  if (!path || process.platform !== "linux") return null;
+  if (!path || !keysFileSupported()) return null;
   let fd: number | undefined;
   try {
     const resolved = realpathSync(path);

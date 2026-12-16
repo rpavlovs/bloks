@@ -85,7 +85,7 @@ test("a runaway loop on one task is still held at the limit", () => {
 });
 
 test("a loop that renames its work every time is held at the budget", () => {
-  const renamed = Array.from({ length: 200 }, (_, i) => `Round ${i}`);
+  const renamed = Array.from({ length: MAX_TASK_BUDGET + 100 }, (_, i) => `Round ${i}`);
   assert.deepEqual(walk(renamed, 4, 10), { at: 10, held: "budget" });
   assert.deepEqual(walk(renamed, 1, MAX_TASK_BUDGET), { at: MAX_TASK_BUDGET, held: "budget" });
   // two names in turn do no better than many
@@ -272,12 +272,12 @@ test("the budget is the person's: checked, saved, shown, and refused to agents",
   const put = (agents: unknown) => f.h.fetch("/api/config", { method: "PUT", body: JSON.stringify({ agents }) });
   const res = await put({ taskBudget: 40 });
   assert.equal(res.status, 200);
-  assert.deepEqual((await res.json()).agents, { turnLimit: 12, taskBudget: 40 });
+  assert.deepEqual((await res.json()).agents, { turnLimit: 12, taskBudget: 40, turnChanges: 12 });
   // the limit alone leaves the budget where it was, and the other way round
   assert.equal((await put({ turnLimit: 20 })).status, 200);
-  assert.deepEqual((await f.h.json("/api/config")).agents, { turnLimit: 20, taskBudget: 40 });
+  assert.deepEqual((await f.h.json("/api/config")).agents, { turnLimit: 20, taskBudget: 40, turnChanges: 12 });
   await f.restart();
-  assert.deepEqual((await f.h.json("/api/config")).agents, { turnLimit: 20, taskBudget: 40 });
+  assert.deepEqual((await f.h.json("/api/config")).agents, { turnLimit: 20, taskBudget: 40, turnChanges: 12 });
   const saved = () => readFileSync(join(f.home, ".bloks/config.json"), "utf8");
   for (const taskBudget of [1, 0, MAX_TASK_BUDGET + 1, 2.5, "40", true, {}]) {
     const before = saved();
