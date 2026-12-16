@@ -129,6 +129,30 @@ const COMMANDS = {
       return request("GET", "/api/agent/models");
     },
   },
+  // listed only where Bloks can read a key file at all (server/keys-file.ts)
+  ...(process.platform === "linux" ? {
+    hearing: {
+      use: "hearing setup --file <absolute path> [--message <id>]",
+      about:
+        "setup asks, in a turn answering the owner here, to set up hearing, which turns their calls, meeting notes, dictation and voice messages into text, " +
+        "with the OPENAI_API_KEY in a file: --file is that file as an absolute path, exactly the one they named (if they named none, tell them which one you chose); " +
+        "--message names their message (default: their newest here). Bloks reads none of their words, so nothing they say or type sets it up. " +
+        "It checks that the file belongs to the user Bloks runs as and that nobody else can change it, then shows them a card of its own: the path, the file it leads to, " +
+        "when it last changed, what the key is used for, where it goes and who pays, with Approve and Decline. Nothing is read or sent unless they approve it there, " +
+        "on a paired phone or in a browser signed in to Bloks; the Bloks window on this computer cannot approve it. Tell them that. " +
+        "Hearing that works stays as it is, and a file they approved before that still holds the key they approved gets no new card and no change. " +
+        "You never see or send the key. Each message is carried out once; the same --message again says where its card stands",
+      run: (args) => {
+        if (args[0] !== "setup") throw new Error("hearing takes setup, like `hearing setup --file /home/me/project/.env`");
+        const flags = parseFlags(args.slice(1));
+        const message = flags.message && flags.message !== "true" ? flags.message : undefined;
+        const file = flags.file && flags.file !== "true" ? flags.file : undefined;
+        // anything else is passed on only to be named as unread
+        const also = [...positional(args.slice(1)), ...Object.keys(flags).filter((k) => k !== "message" && k !== "file").map((k) => `--${k}`)];
+        return request("POST", "/api/agent/hearing/setup", { ...(message ? { message } : {}), ...(file ? { file } : {}), ...(also.length ? { also } : {}) });
+      },
+    },
+  } : {}),
   where: {
     use: "where <words…>",
     about:

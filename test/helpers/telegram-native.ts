@@ -34,7 +34,7 @@ interface Call { method: string; body: any; at: number; token: string }
 /** Telegram, as far as this bot ever sees it. Files arrive as forms and
  * are kept as what they were called, what they said they were and how
  * big they were. */
-async function telegramStub(t: TestContext) {
+export async function telegramStub(t: TestContext) {
   const state = { updates: [] as any[], next: 1, calls: [] as Call[], messageId: 100, holdToken: "", heldPolls: [] as Array<() => void>, pollTokens: [] as string[], getMeReplies: new Map<string, { status?: number; body: unknown }>(), holdDelete: false, deleteReleases: [] as Array<() => void>, deleted: [] as Array<{ id: number; at: number }>,
     /** How Telegram answers one send: held until a test releases it, the
      * connection dropped once the message arrived (an unknown result),
