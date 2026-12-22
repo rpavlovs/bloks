@@ -62,11 +62,11 @@ export interface ReservedReport {
 
 export const REPORT_PENDING: ReportResponse = {
   status: 202,
-  body: { ok: false, pending: true, note: "This direct message is still pending. Retry the same words and destination to check it; do not send a replacement." },
+  body: { ok: false, pending: true, note: "This direct message is still pending. This was your last message for this turn. In this same turn, repeating the exact command only checks the original receipt. It won’t send another copy. Keep the dependent step open." },
 };
 export const REPORT_UNCERTAIN: ReportResponse = {
   status: 202,
-  body: { ok: false, uncertain: true, note: "This direct message may have been accepted. Retry only the same submission to check its receipt; do not send it again elsewhere." },
+  body: { ok: false, uncertain: true, note: "Delivery is uncertain. This was your last message for this turn. In this same turn, repeating the exact command only checks the original receipt. It won’t send another copy. Keep the dependent step open. Check for effects. Do not send a replacement." },
 };
 
 /** Admission is not delivery: a queued message can later be withdrawn.

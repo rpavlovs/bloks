@@ -246,6 +246,8 @@ test("an agent's correction goes into the turn its own message started, and anyo
   await h.fetch(`/api/bots/${manager.id}/messages`, { method: "POST", body: JSON.stringify({ text: `RUN ask say ${worker.id} TASK find a boat tour` }) });
   assert.ok(await waitFor(async () => texts(await messages(h, worker)).includes("Working on it")), "the worker's turn never started");
 
+  assert.match((await said("ask")).note, /Silence is not approval/);
+
   // An agent whose message did not start that turn, and who may not stop
   // the worker, waits like any message, and is told why.
   await h.fetch(`/api/bots/${other.id}/messages`, { method: "POST", body: JSON.stringify({ text: `RUN other say ${worker.id} --now OTHER drop it` }) });
@@ -255,6 +257,8 @@ test("an agent's correction goes into the turn its own message started, and anyo
   assert.notEqual(fromOther.steered, true);
   assert.match(fromOther.note, /did not join that turn/);
   assert.match(fromOther.note, /not started by your message/);
+  assert.match(fromOther.note, /Keep the disputed step open.*can reach someone you know has authority/);
+  assert.match(fromOther.note, /Silence is not approval/);
 
   // The manager's correction goes into the running turn, as the person's
   // words would, and the manager is told the same thing the person is.
@@ -264,7 +268,8 @@ test("an agent's correction goes into the turn its own message started, and anyo
   assert.ok(fromManager, "the manager's second turn never ran");
   assert.notEqual(fromManager.queued, true, `it waited for the next turn instead of going into this one: ${JSON.stringify(fromManager)}`);
   assert.equal(fromManager.steered, true);
-  assert.match(fromManager.note, /reads this after the step it is on/);
+  assert.match(fromManager.note, /Delivery is unconfirmed/);
+  assert.doesNotMatch(fromManager.note, /reads this/);
 
   assert.ok(await waitFor(async () => texts(await messages(h, worker)).includes("Changed course: CHANGE")), "the running turn never took the correction");
   const list = await messages(h, worker);

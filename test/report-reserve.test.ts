@@ -24,6 +24,8 @@ for (const budget of [12, 24]) {
  test(`pending report refusals at ${budget} preserve its claim and receipt`,async t=>{
   const f=await reporting(t,{budget});await f.use();await f.control('hold');
   const pending=await f.say();assert.equal(pending.body.pending,true);
+  assert.match(pending.body.note,/last message.*same turn.*exact command only checks the original receipt.*won’t send another copy/);
+  assert.doesNotMatch(pending.body.note,/bloks org|lead|intervene/);
   await refusedBoth(f,/still being submitted/);
   assert.deepEqual(await f.say(),pending);
   assert.equal((await f.control('token',{token:f.token})).spent,budget);
@@ -36,6 +38,8 @@ for (const budget of [12, 24]) {
  test(`uncertain report refusals at ${budget} do not replay or add credit`,async t=>{
   const f=await reporting(t,{budget});await f.use();await f.control('fault',{mode:'after-persist'});
   const uncertain=await f.say();assert.equal(uncertain.body.uncertain,true);
+  assert.match(uncertain.body.note,/^Delivery is uncertain.*last message.*same turn.*exact command only checks the original receipt.*won’t send another copy.*Check for effects/);
+  assert.doesNotMatch(uncertain.body.note,/bloks org|lead|intervene|take.back|take them back/i);
   await refusedBoth(f,/may have been accepted/);
   assert.deepEqual(await f.say(),uncertain);
   assert.equal((await f.control('token',{token:f.token})).spent,budget);
@@ -47,6 +51,9 @@ for (const budget of [12, 24]) {
   const f=await reporting(t,{budget});
   await f.request('POST',`/api/bots/${f.target.id}/messages`,{text:'BUSY'});
   await f.use();const receipt=await f.accepted();assert.equal(receipt.body.queued,true);
+  assert.ok(receipt.body.note.includes(`In a later turn, if your messages are still waiting, you can take them back with \`bloks take-back ${f.target.id}\`.`));
+  assert.match(receipt.body.note,/can’t send another message this turn/);
+  assert.doesNotMatch(receipt.body.note,/bloks org|lead|intervene/);
   await refusedBoth(f,/accepted into a queue.*does not confirm current delivery/);
   const next=await f.control('mint',{bot:f.sender.id,task:f.sender.threadId});
   const taken=await f.request('POST',`/api/bots/${f.target.id}/take-back`,{},next.token);
@@ -303,18 +310,22 @@ test('late acceptance patches the open sender row and its folded result exactly 
  }finally{abort.abort();await reading;}
 });
 
-test('a Codex refusal of the reserved steer queues the message once and the retry reads that receipt',async t=>{
- const f=await reporting(t);writeFileSync(join(f.home,'steer-mode'),'refuse');
+for(const budget of [12,24])test(`a Codex refusal of the reserved steer at ${budget} queues the message once and the retry reads that receipt`,async t=>{
+ const f=await reporting(t,{budget});writeFileSync(join(f.home,'steer-mode'),'refuse');
  await f.request('POST',`/api/bots/${f.target.id}/messages`,{text:'BUSY'});
  await until(()=>f.calls().some(c=>c.method==='turn/start'));await f.use();
  const body={text:'FINAL',now:true};const first=await f.accepted(body);
- assert.equal(first.body.queued,true);assert.match(first.body.note,/did not join that turn/);
+ assert.equal(first.body.queued,true);
+ assert.match(first.body.note,/^Delivery to the running turn is unconfirmed.*may run twice.*Do not resend.*effects/);
+ assert.match(first.body.note,/can’t send another message this turn/);
+ assert.doesNotMatch(first.body.note,/bloks org|lead|intervene|take.back|take them back/i);
+ assert.doesNotMatch(first.body.note,/did not join that turn/);
  assert.deepEqual(await f.say(body),first);
  assert.equal(f.calls().filter(c=>c.method==='turn/steer').length,1);
  const words=(await f.messages()).filter(m=>m.text==='FINAL');assert.equal(words.length,1);assert.equal(words[0].queued,true);
  assert.equal((await f.messages(f.sender)).find(m=>m.agent?.dir==='out'&&m.text==='FINAL')?.agent.status,'queued');
  assert.equal((await f.say({text:'replacement'})).status,429);
- assert.equal((await f.control('token',{token:f.token})).spent,13);
+ assert.equal((await f.control('token',{token:f.token})).spent,budget+1);
 });
 
 test('the person\'s words behind an uncertain reserved steer still wait for the turn',async t=>{

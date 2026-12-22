@@ -22362,7 +22362,7 @@ function steerLane(
   bot: BotRecord,
   lane: TaskRecord,
   text: string,
-  options: { admission?: DirectAdmission; replyTo?: ReplyRef; mentioned?: Mentioned; personal?: boolean; from?: { botId: string; name: string; laneId?: string }; fromTelegram?: boolean; telegramBinding?: Message["telegramBinding"]; telegramPerson?: TelegramSender; telegramDelegate?: TelegramSender; telegramGroup?: TelegramOwnerGroup; delivery?: Delivery; moving?: string } = {},
+  options: { receipt?: AgentSteerReceipt; admission?: DirectAdmission; replyTo?: ReplyRef; mentioned?: Mentioned; personal?: boolean; from?: { botId: string; name: string; laneId?: string }; fromTelegram?: boolean; telegramBinding?: Message["telegramBinding"]; telegramPerson?: TelegramSender; telegramDelegate?: TelegramSender; telegramGroup?: TelegramOwnerGroup; delivery?: Delivery; moving?: string } = {},
 ): Promise<Message | null> {
   const previous = steerAttempts.get(lane.id);
   if (!previous && laneInstance(bot, lane.id)?.driverKind !== "codex") return steerOne(bot, lane, text, options);
@@ -22389,7 +22389,7 @@ async function steerOne(
   bot: BotRecord,
   lane: TaskRecord,
   text: string,
-  options: { admission?: DirectAdmission; replyTo?: ReplyRef; mentioned?: Mentioned; personal?: boolean; from?: { botId: string; name: string; laneId?: string }; fromTelegram?: boolean; telegramBinding?: Message["telegramBinding"]; telegramPerson?: TelegramSender; telegramDelegate?: TelegramSender; telegramGroup?: TelegramOwnerGroup; delivery?: Delivery; moving?: string } = {},
+  options: { receipt?: AgentSteerReceipt; admission?: DirectAdmission; replyTo?: ReplyRef; mentioned?: Mentioned; personal?: boolean; from?: { botId: string; name: string; laneId?: string }; fromTelegram?: boolean; telegramBinding?: Message["telegramBinding"]; telegramPerson?: TelegramSender; telegramDelegate?: TelegramSender; telegramGroup?: TelegramOwnerGroup; delivery?: Delivery; moving?: string } = {},
 ): Promise<Message | null> {
   // an agent's words reach the engine framed, so they are never a command
   if (commandTurns.has(lane.id) || (!options.telegramPerson && !options.from && acceptingNative(bot, lane.id) && commandFor(text, acceptingNative(bot, lane.id)!))) return null;
@@ -22471,10 +22471,14 @@ async function steerOne(
     try {
       taking = adapter.steerTurn(lane.id, words, {
         ...(names.length ? { skillNames: names } : {}),
-        ...(sourceTurnId ? { onAccepted: (acceptedTurnId: string) => { if (acceptedTurnId === sourceTurnId) joinedTurnId = sourceTurnId; } } : {}),
+        ...(sourceTurnId ? { onAccepted: (acceptedTurnId: string) => { if (acceptedTurnId === sourceTurnId) joinedTurnId = sourceTurnId; } }
+          : options.receipt ? { onAccepted: () => { options.receipt!.accepted = true; } } : {}),
         // Ask the driver to tell an explicit refusal from a lost receipt
         // for every steer, so an uncertain one at least holds the finish.
-        onDispatch: () => options.admission?.beforeEffect(),
+        onDispatch: () => {
+          options.admission?.beforeEffect();
+          if (options.receipt) options.receipt.dispatched = true;
+        },
         onUnread,
       }).catch(uncertain);
     } catch (error) {
@@ -22943,6 +22947,15 @@ async function sendWaitingNow(bot: BotRecord, lane: TaskRecord, only?: string): 
   return "stopped";
 }
 
+// The adapter can take a message without a matching engine receipt.
+type AgentSteerReceipt = { dispatched?: true; accepted?: true };
+
+function directNote(note = "", queued = false, reserved = false): string {
+  if (queued && !reserved) return [note, "Keep the disputed step open. If this may arrive too late and you can reach someone you know has authority to intervene, ask them to hold only that step. Silence is not approval."].filter(Boolean).join(" ");
+  const limit = queued ? "You can’t send another message this turn." : "";
+  return [note, limit, "If a step depends on a review, wait for an explicit answer before taking it. Silence is not approval."].filter(Boolean).join(" ");
+}
+
 /** Per-request observation at recipient admission, used only by the final say. */
 interface DirectAdmission {
   beforeEffect(): void;
@@ -23012,8 +23025,8 @@ async function sendUserMessage(
   const admission = options.guardedAdmission?.(lane);
   // A kept-back message's receipt is fixed the moment it is admitted, so
   // what the sender is told goes in with the admission rather than after.
-  const noting = (note: string): DirectAdmission | undefined =>
-    admission && { beforeEffect: () => admission.beforeEffect(), accepted: (kind) => admission.accepted(kind, note) };
+  const noting = (note: () => string): DirectAdmission | undefined =>
+    admission && { beforeEffect: () => admission.beforeEffect(), accepted: (kind) => admission.accepted(kind, note()) };
   // waiting behind a turn or not, it was said to this agent now
   const yours = Boolean(options.yours && !options.from);
   if (yours) withYou({ bot });
@@ -23116,16 +23129,21 @@ async function sendUserMessage(
     // agent's message does, and the sender is told why.
     let notJoined = "";
     let askedEngine = false;
+    const receipt: AgentSteerReceipt = {};
     if (options.from && options.now && lane.busy) {
       const why = mayJoin(options.from.botId, bot, lane);
       askedEngine = !why;
-      const joined = `${bot.name} is in the middle of a turn and reads this after the step it is on.`;
-      const steered = why ? null : await steerLane(bot, lane, text, { replyTo: options.replyTo, from: options.from, personal: false, admission: noting(joined) });
+      const joined = () => receipt.accepted
+        ? "The engine accepted the message. Check the work before assuming it changed."
+        : "Delivery is unconfirmed. Do not resend. Check for effects in the work.";
+      const steered = why ? null : await steerLane(bot, lane, text, { replyTo: options.replyTo, from: options.from, personal: false, admission: noting(joined), receipt });
       if (steered) {
         heard();
-        return { ok: true, steered: true, taskId: lane.id, lane: lane.title, note: joined };
+        return { ok: true, steered: true, taskId: lane.id, lane: lane.title, note: joined() };
       }
-      notJoined = ` It did not join that turn: ${why ?? `${bot.name}'s turn could not take words mid-turn just then`}.`;
+      notJoined = receipt.dispatched
+        ? "Delivery to the running turn is unconfirmed. A copy queued, so this may run twice. Do not resend. Check for earlier effects."
+        : ` It did not join that turn: ${why ?? `${bot.name}'s turn could not take words mid-turn just then`}.`;
     }
     // Said to the sender too: an agent that thought its "stop" landed would
     // carry on as if the other had stopped (GitHub 141).
@@ -23138,12 +23156,12 @@ async function sendUserMessage(
       : lane.busy
         ? `${bot.name} is in the middle of a turn; this waits until that turn ends.`
         : `Messages said to ${bot.name} before this one are still waiting to go; this goes with them.`;
-    const stop =
-      lane.busy && options.from && mayStop(options.from.botId, bot.id) ? ` To stop it now, use \`bloks stop ${bot.id} "<why>"\`.` : "";
-    const takeBack = options.from ? ` To take back your messages while they wait, use \`bloks take-back ${bot.id}\`.` : "";
-    const note = waits + notJoined + stop + takeBack;
+    const takeBack = !options.from ? "" : options.guardedAdmission
+      ? ` In a later turn, if your messages are still waiting, you can take them back with \`bloks take-back ${bot.id}\`.`
+      : ` To take back your messages while they wait, use \`bloks take-back ${bot.id}\`.`;
+    const note = receipt.dispatched ? notJoined : waits + notJoined + takeBack;
     queueOnLane(bot.id, lane.id, text, {
-      replyTo: options.replyTo, mentioned: options.mentioned, from: options.from, personal: options.personal, chain: options.chain?.depth, chainTask: options.chain?.task, admission: noting(note),
+      replyTo: options.replyTo, mentioned: options.mentioned, from: options.from, personal: options.personal, chain: options.chain?.depth, chainTask: options.chain?.task, admission: noting(() => note),
       ...(drain.on && yours ? { waitsFor: "restart" as const } : paused ? { waitsFor: "pause" as const, waitsUntil: paused.until } : {}),
       ...(delivery ? { delivery } : {}),
       onQueued: options.onQueued,
@@ -28547,7 +28565,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
                   ok: true, ...destination,
                   ...(kind === "queued" ? { queued: true } : {}),
                   ...(kind === "steered" ? { steered: true } : {}),
-                  ...(said || closed ? { note: [said, closed].filter(Boolean).join(" ") } : {}),
+                  note: directNote([said, closed].filter(Boolean).join(" "), kind === "queued", true),
                   ...(closed ? { laneClosed: true } : {}),
                 } };
                 held.response = admitted;
@@ -28689,7 +28707,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       const receipt = closedNote
         ? { ...result, laneClosed: true, note: result.note ? `${result.note} ${closedNote}` : closedNote }
         : result;
-      return json(res, 202, warning ? { ...receipt, engine: warning } : receipt);
+      const answer = from ? { ...receipt, note: directNote(receipt.note, result.queued || Boolean(waiting)) } : receipt;
+      return json(res, 202, warning ? { ...answer, engine: warning } : answer);
     }
     // ── task lanes ──
     // ── voices: how agents sound ──
