@@ -2033,13 +2033,12 @@ work under way: `bloks say <agent> --now <text>`, which is `now: true`
 on `POST /api/bots/:id/messages` from an agent's credential. It is
 honoured only when the sender's own message started the running turn
 (`replyingTo`) or the sender may stop that agent anyway (`mayStop`),
-both decided in `mayJoin`; joining is the gentler of the two, since
-nothing is thrown away and the agent reads it after the step it is on.
-Then it goes in through `steerLane` like the person's words, the engine
-hears who it is from, the conversation keeps it as that agent's
-message, and the sender is told the agent reads it after its current
-step. Otherwise, or when the turn cannot take it, it waits as below and
-the sender's answer says why. Without `--now` nothing changes, and a
+both decided in `mayJoin`. Joining leaves the current work in place.
+`steerLane` passes the words with the sender's identity. The receipt
+reports engine acceptance only when confirmed. It cannot show whether
+the agent read the message or acted on it. If the message waits instead,
+the receipt gives the reason or warns of a possible duplicate when the
+running turn may also have received it. Without `--now` nothing changes, and a
 room never takes it: its members speak one at a time.
 
 Everything else said to a lane in the middle of a turn (another agent,
@@ -2105,8 +2104,9 @@ carry service provenance.
 ## Agents writing to agents
 
 `bloks say` to an idle agent starts a turn there, a paid one, and a
-turn's own budget (`TURN_BUDGET` in `server/agent-cli.ts`) starts again
-in every one of them, so it bounds a turn and not the back and forth.
+turn's own budget (`TURN_BUDGET` in `server/agent-cli.ts`, or the
+twenty-four the person may choose) starts again in every one of them, so
+it bounds a turn and not the back and forth.
 That is counted on its own: each lane's latest turn has a place in a
 chain (`agentChain` in `server/index.ts`), 0 when the person, a routine,
 a watcher, a webhook or an email started it, and one more than the
@@ -2245,10 +2245,27 @@ the same place, sent again, read that receipt (accepted, queued or
 steered, with the note and the engine-readiness warning any message
 gets) without delivering anything a second time, and different words
 are refused. A refusal before anything reached the recipient leaves the
-slot free. One that might have arrived (the engine's pipe closing
-mid-steer, say) is answered as uncertain, keeps the slot, and is never
-queued again; Codex answering a steer with an error is a definite no,
-and the message waits for the next turn as any other does.
+slot free. A lost reply (for example, the engine's pipe closing
+mid-steer) keeps the slot. Checking that uncertain receipt sends
+no new copy. A Codex error reply can leave a copy queued for the next
+turn. Only the specific refusals recognised by `steerRefused` establish
+that Codex did not take the words. The receipt warns of a possible
+duplicate whenever a copy queues after dispatch.
+
+The person may choose twenty-four instead (`agents.turnChanges` in
+Settings, Behaviour; `turnChangesOf`), for their own agents' full
+credentials only: a Telegram reply credential (a group's, or a person's
+without full access) and an admin's messenger keep twelve. The number is
+read as the turn claims its lane and fixed on the credential when it is
+minted, so a choice saved while a turn runs is the next turn's, and a
+renewal never refills it. A retry or the backup that Bloks starts in the
+same running server keeps the number the failed turn began with
+(`Asked.changes`); a pickup after a restart, a retry from the incident
+desk and any new request read the choice as saved. Every new credential
+counts from nothing and has its own kept-back message, as before, so one
+request can span more than one allowance. Bloks does not automatically
+replay sends from an earlier attempt. Receipt identity belongs to one
+credential; a new attempt must reconcile any uncertain send.
 
 Rooms and the job board carry the count too, or an agent could keep
 another going through them. An agent naming someone in a room, from the
@@ -4291,7 +4308,7 @@ the person's message that started it (`currentTurn`), so the agent
 asking on a later turn brings it back. An ask for a conversation not on
 screen waits there for ten minutes. Asking for the panel already in
 front still goes ahead, for what it names inside it. Neither this nor the
-browser counts against the turn's twelve changes.
+browser counts against the turn's changes.
 
 Each tab carries one dot: orange while its panel waits on the person (an
 unanswered approval for a computer action, the browser taken over while

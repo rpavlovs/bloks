@@ -22,7 +22,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import * as attachments from "./attachments.ts";
 import { sendBody } from "./compress.ts";
 import { dismissedPreparation } from "./preparation-state.ts";
-import { agentTurnLimit, validTurnLimit, pastAgentLimit, chainName, chainExcerpt, chainLimitText, chainAgentRefusal, MIN_AGENT_CHAIN_LIMIT, MAX_AGENT_CHAIN_LIMIT, agentTaskBudget, validTaskBudget, chainPast, taskFor, taskName, chainHoldText, heldSay, heldSaysText, withHeldSay, MIN_TASK_BUDGET, MAX_TASK_BUDGET, type ChainBound, type ChainTask, type HeldSay } from "./agent-chain.ts";
+import { agentTurnLimit, validTurnLimit, chainName, chainExcerpt, chainLimitText, chainAgentRefusal, MIN_AGENT_CHAIN_LIMIT, MAX_AGENT_CHAIN_LIMIT, agentTaskBudget, validTaskBudget, chainPast, taskFor, taskName, chainHoldText, heldSay, heldSaysText, withHeldSay, MIN_TASK_BUDGET, MAX_TASK_BUDGET, MAX_TASK_NAME_CHARS, type ChainBound, type ChainTask, type HeldSay } from "./agent-chain.ts";
 import { takeBackWaiting } from "./take-back.ts";
 import { DeviceSettings, type ReportSource } from "./settings-devices.ts";
 import { CONTEXT_MS, EMPTY_STATE, FRESH_WAIT_MS, Whereabouts, cleanState, crossingWords, hearsWhere, parsePlace, placePending, placeStep, placeWords, precisionWords, readSeen, agoWords, sideOf, DEFAULT_RADIUS, type LocationState, type SharedLocation } from "./location.ts";
@@ -324,7 +324,7 @@ import {
   type SkillFile,
 } from "./catalog.ts";
 import { CatalogInstalls, CatalogSource, checkSourceUrl, StagedReviews, type Staged, type TeamInstall } from "./catalog-source.ts";
-import { REPORT_UNCERTAIN, type ReservedReport, type ReportResponse, AgentTokens, allows, capabilities, keptBackRefusal, CLI_FROM_ENV, cliBriefing, cliMovedNote, messageHint, runsAProcess, secretHint, type AgentToken } from "./agent-cli.ts";
+import { REPORT_UNCERTAIN, type ReservedReport, type ReportResponse, AgentTokens, allows, capabilities, keptBackRefusal, keptBackStatus, CLI_FROM_ENV, cliBriefing, cliMovedNote, messageHint, runsAProcess, secretHint, changesInWords, turnChangesOf, validTurnChanges, type AgentToken } from "./agent-cli.ts";
 import {
   CACHE_LIFETIME_MS,
   COMPACT_AT,
@@ -572,6 +572,9 @@ import {
 } from "./connections.ts";
 import { checkGitHubCli, execRunner, ghHint, GH_SETUP_GIT, GH_SIGN_IN, type GitHubCliStatus } from "./cli-plugins.ts";
 import { ExtensionStore, extensionsRoute } from "./extension-routes.ts";
+import { CanvasStore } from "./canvases.ts";
+import { LibraryIndex } from "./library.ts";
+import { libraryRoute, type LibraryDeps } from "./library-routes.ts";
 import { claimDataFolder, inUseMessage } from "./data-lock.ts";
 import { BRIEF_ASK, describe as describeRoutine, FAILS_TO_PAUSE, isQuiet as quietRoutine, isQuietReply, lastReportNote, MAX_ROUTINES, normalize as normalizeRoutine, nextScheduledAfter, lastScheduledBefore, promptTooLong, QUIET_ASK, QUIET_COMMAND_ASK, type Routine, RoutineStore, scheduleProblem, todoAsk } from "./routines.ts";
 import { catchUpText, engineIsFresh, freshTurnText } from "./turn-context.ts";
@@ -1211,9 +1214,9 @@ function dockAsk(
   body: Record<string, unknown>,
 ): { ask: { botId: string; threadId: string; panel: string; target?: Record<string, unknown> } } | { status: number; error: string } {
   const panel = typeof body.panel === "string" ? body.panel.trim().toLowerCase() : "";
-  const names: Record<string, string> = { files: "docs", file: "docs", docs: "docs", doc: "docs", changes: "changes", browser: "browser", terminal: "terminal", timeline: "trace", trace: "trace", computer: "computer" };
+  const names: Record<string, string> = { files: "docs", file: "docs", docs: "docs", doc: "docs", changes: "changes", browser: "browser", terminal: "terminal", timeline: "trace", trace: "trace", computer: "computer", canvas: "canvas" };
   const id = names[panel];
-  if (!id) return { status: 400, error: "dock show takes files, changes, browser, terminal, timeline or computer" };
+  if (!id) return { status: 400, error: "dock show takes files, changes, browser, terminal, timeline, computer or canvas" };
   const target = typeof body.target === "string" ? body.target.trim() : "";
   const line = Number(body.line);
   const at = Number.isInteger(line) && line > 0 && line < 10_000_000 ? line : undefined;
@@ -1234,6 +1237,11 @@ function dockAsk(
   if (id === "browser") {
     if (!/^https?:\/\//i.test(target) || target.length > 2000) return { status: 400, error: "dock show browser takes an http or https address" };
     return { ask: { ...ask, target: { kind: "page", url: target } } };
+  }
+  if (id === "canvas") {
+    // a canvas is the workspace's, so any agent may show one it can read
+    if (!canvasStore.exists(target)) return { status: 404, error: `there is no canvas ${target}: \`bloks canvas list\` lists them` };
+    return { ask: { ...ask, target: { kind: "canvas", id: target } } };
   }
   if (id === "terminal") {
     const session = /^[\w-]+$/.test(target) ? terminals.get(bot.id, target) : null;
@@ -2212,6 +2220,9 @@ interface Asked {
   replyTo?: ReplyRef;
   mentionContext?: string;
   answering?: { peerId: string; peerName: string; laneId?: string };
+  /** The changes its credential could make (agents.turnChanges), as the
+   * turn that was asked it began, which a retry or the backup keeps. */
+  changes?: number;
 }
 interface Recovery {
   asked: Asked;
@@ -3895,10 +3906,31 @@ async function checkEngineUpdates() {
 setTimeout(() => void checkEngineUpdates(), 20_000).unref?.();
 setInterval(() => void checkEngineUpdates(), 6 * 60 * 60_000).unref?.();
 
+/** The Library's own index (server/library.ts), made on first use: a file
+ * carded before the rest of the server has started is still noted. */
+let libraryIndexHeld: LibraryIndex | null = null;
+const libraryIndex = () => (libraryIndexHeld ??= new LibraryIndex(join(DATA_DIR, "library.json")));
+
+/** A file put in a conversation as a card: the Library keeps which
+ * conversation, so it can take the person back there. Not for a member's
+ * private conversation, which the owner's Library does not see. */
+function noteLibraryOrigin(threadId: string, message: SeenMessage) {
+  if (message.kind !== "artifact" || !message.artifact?.name || !message.id) return;
+  const botId = message.from ?? store.botByThread(threadId)?.id;
+  if (!botId || privateTo(threadId, botId)) return;
+  libraryIndex().noteOrigin(botId, message.artifact.name, { threadId, messageId: message.id, at: Date.now() });
+}
+
 function broadcast(payload: unknown) {
   // a routine or a watcher changed: a sleeping machine's next wake may too
   const kind = (payload as { kind?: unknown } | null)?.kind;
   if (kind === "routines" || kind === "watchers") nextDueChanged();
+  if (kind === "message") {
+    try {
+      const { threadId, message } = payload as { threadId: string; message: SeenMessage };
+      noteLibraryOrigin(threadId, message);
+    } catch {}
+  }
   // a run from a script reads what its conversations say off the same
   // frames the app does (server/runs.ts)
   if (kind === "message" && runs.active) {
@@ -4417,6 +4449,7 @@ function askAgain(bot: BotRecord, laneId: string, recovery: Recovery, delay: num
       ...(asked.mentionContext ? { mentioned: { notes: [], context: asked.mentionContext } } : {}),
       ...(asked.answering ? { answering: asked.answering } : {}),
       ...(requester ? { requester } : {}),
+      ...(asked.changes !== undefined ? { turnChanges: asked.changes } : {}),
     }).catch((e) => {
       if (recoveries.get(laneId) === recovery) recoveries.delete(laneId);
       const why = redactSecrets(e instanceof Error ? e.message : String(e));
@@ -6451,6 +6484,8 @@ async function onRuntimeEvent(event: RuntimeEvent) {
         // lend its trust to someone else's words asked again
         const requester = laneRequester.get(event.threadId) ?? askedLast.get(event.threadId);
         const serviceMessages = turnAsked.get(event.threadId)?.serviceMessages;
+        // the number this work began with, read now for the same reason
+        const changes = turnAsked.get(event.threadId)?.changes;
         void (async () => {
           const folded = await foldContext(bot.id, event.threadId, true).catch(() => false);
           if (folded && said?.text) {
@@ -6458,7 +6493,7 @@ async function onRuntimeEvent(event: RuntimeEvent) {
             // when the retry cannot start. Another agent's words and a
             // service's wake are asked again framed as they were first.
             const words = said.agent?.dir === "in" || said.via === "service" ? storedPrompt(said) : said.text;
-            await startTurn(bot.id, words, { taskId: event.threadId, presetMessage: true, retry: true, byYou: turnsForYou.has(event.threadId), ...(serviceMessages ? { serviceMessages } : {}), routine: said.via === "routine" ? said.routine : undefined, ...(requester ? { requester } : {}) }).catch(
+            await startTurn(bot.id, words, { taskId: event.threadId, presetMessage: true, retry: true, byYou: turnsForYou.has(event.threadId), ...(serviceMessages ? { serviceMessages } : {}), routine: said.via === "routine" ? said.routine : undefined, ...(requester ? { requester } : {}), ...(changes !== undefined ? { turnChanges: changes } : {}) }).catch(
               (e) => endTelegramWaits(event.threadId, `Could not answer: ${redactSecrets(e instanceof Error ? e.message : String(e))}`),
             );
           } else {
@@ -8237,6 +8272,11 @@ async function startClaimedTurn(
      * (recoverTurn), which keeps the message's place in what has been
      * tried for it. */
     recovery?: Recovery["stage"];
+    /** The changes the failed turn's credential could make (Asked.changes),
+     * for a retry or backup Bloks starts in this running server. Read
+     * only with `retry` or `fallback`; any other turn reads the choice
+     * as saved now. */
+    turnChanges?: number;
     /** Server-created accepting instance for a queued native command. */
     commandInstance?: string;
     /** How many turns in a row agents have started, this one included,
@@ -8354,6 +8394,16 @@ async function startClaimedTurn(
   // (or startTurn lets go of it, if this start gives up first).
   claim.lane = task.id;
   claimedLanes.set(task.id, claim);
+  // The changes this turn's own credential may make (agents.turnChanges),
+  // read now as it begins: the credential is minted further on, once the
+  // engine's place is ready, and a choice saved meanwhile is the next
+  // turn's. A retry or backup Bloks starts in this running server keeps
+  // the number the failed turn began with; a pickup after a restart, and
+  // anything new, reads the choice as saved. Each credential still starts
+  // its count at nothing (AgentTokens.mint).
+  const turnChanges = !opts.carriedOn && (opts.retry || opts.fallback) && validTurnChanges(opts.turnChanges)
+    ? opts.turnChanges
+    : turnChangesNow();
   // Do not attach personal additions to a room, command, automation or
   // another agent's turn. A retry or backup is a different attempt too.
   const native = acceptingNative(bot, task.id);
@@ -8763,6 +8813,7 @@ async function startClaimedTurn(
       ...(opts.routine ? { routine: opts.routine } : {}),
       ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
       ...(opts.mentioned?.context ? { mentionContext: opts.mentioned.context } : {}),
+      changes: turnChanges,
     });
   } else if (blok || command) turnAsked.delete(task.id);
   // A named skill injects instructions. Take names from the person's
@@ -9796,7 +9847,7 @@ async function startClaimedTurn(
       const credential = personSource
         ? agentTokens.mintReply(bot.id, task.id, Date.now(), personSource, laneTurns.get(task.id) ?? 0)
         : !sharing && owners && runsAProcess(instance.driverKind)
-          ? agentTokens.mint(bot.id, task.id, Date.now(), laneTurns.get(task.id) ?? 0)
+          ? agentTokens.mint(bot.id, task.id, Date.now(), laneTurns.get(task.id) ?? 0, turnChanges)
           : messageRoute === "cli"
             ? agentTokens.mintMessenger(bot.id, task.id, Date.now(), laneTurns.get(task.id) ?? 0)
             : null;
@@ -10943,7 +10994,7 @@ async function fireWatcher(w: Watcher, bot: BotRecord, what: string) {
     // Busy, or Bloks finishing up to restart, it waits in the same queue
     // as a person's message would.
     const lane = watcherLane(w, bot);
-    const chain = w.chain ? { chain: w.chain } : {};
+    const chain = w.chain ? { chain: w.chain, ...(w.chainTask ? { chainTask: w.chainTask } : {}) } : {};
     // what the turn does to a watched folder is its own (ownTurns), noted
     // before it starts, since a quick one can end before startTurn returns
     const own = (message: Message) => {
@@ -11035,8 +11086,8 @@ async function checkWatcher(id: string, manual = false): Promise<{ fired: boolea
     }
     // An agent's watcher past the limit is held without looking, so
     // whatever changed is still there for the look after the person's say.
-    if (chainPastLimit(w.chain ?? 0)) {
-      const why = chainHeld(`The watcher ${chainName(w.name)} did not look for ${chainName(bot.name)}.`);
+    if (filedPast(w.chain ?? 0, w.chainTask)) {
+      const why = chainHeld(`The watcher ${chainName(w.name)} did not look for ${chainName(bot.name)}.`, w.chain ?? 0, w.chainTask);
       // the person is told once a hold starts, not at every look it holds
       const toldAlready = w.lastError === why;
       w.lastCheck = Date.now();
@@ -11625,6 +11676,22 @@ async function fireAppTurn(w: Watcher, bot: BotRecord, text: string): Promise<{ 
 
 /** The installed workspace extensions (server/extension-routes.ts). */
 const extensionStore = new ExtensionStore(DATA_DIR);
+
+/** The workspace's canvases (server/canvases.ts). */
+const canvasStore = new CanvasStore(join(DATA_DIR, "canvases"));
+
+/** What the Library's routes need (server/library-routes.ts): the agents
+ * whose files it shows, which are every agent but a member's own, and a
+ * way to tell the windows when something in it changed. */
+function libraryDeps(agent: { botId: string } | null): LibraryDeps {
+  return {
+    index: libraryIndex(),
+    canvases: canvasStore,
+    agents: () => store.bots.filter((b) => !(b.solo && b.solo.by !== "owner")).map((b) => ({ id: b.id, name: b.name })),
+    agent,
+    changed: (what) => broadcast(what),
+  };
+}
 
 /**
  * An extension's words to one of the owner's agents, from a command the
@@ -13656,18 +13723,22 @@ function unaskedTurn(laneId: string): boolean {
 /** How many turns in a row agents may start in one another, or in
  * themselves, with `bloks say` before the person has a say. Each one is
  * a paid turn, and a turn's own budget (TURN_BUDGET in
- * server/agent-cli.ts) starts again in every one of them, so nothing
- * else stops two agents keeping each other going all afternoon. The
+ * server/agent-cli.ts, or the twenty-four the person may choose) starts
+ * again in every one of them, so nothing else stops two agents keeping
+ * each other going all afternoon. The
  * workspace limit defaults to twelve, and the person may set it from 1
  * to 50 (server/agent-chain.ts). Rooms have their own bound as well
  * (MAX_AGENT_HOPS in server/room-hops.ts). */
 function agentLimit(): number { return agentTurnLimit(cfg.agents?.turnLimit); }
-function chainPastLimit(depth: number): boolean { return pastAgentLimit(depth, agentLimit()); }
 /** The turns in a row the person allowed across separate tasks, or null
  * when they have not, which leaves the whole chain on the limit
  * (server/agent-chain.ts, GitHub 326). Only the person sets it: an agent
  * is refused the config route, and naming a task gives it nothing more. */
 function agentBudget(): number | null { return agentTaskBudget(cfg.agents?.taskBudget); }
+/** The changes a turn of the owner's own agents may make, twelve unless
+ * the person chose twenty-four (server/agent-cli.ts, turnChangesOf). Only
+ * the person sets it, the same way as the two above. */
+function turnChangesNow(): number { return turnChangesOf(cfg.agents?.turnChanges); }
 /** The place a message, job, routine or watcher from the turn in
  * `laneId` takes: one past that turn's own. */
 function nextAgentChain(laneId: string): number {
@@ -13756,8 +13827,13 @@ function burstChain(laneId: string, items: ReadonlyArray<{ messageId?: string; c
 
 /** The task a turn that takes these waiting items is on: the one every
  * agent's message among them, and the turn it goes on from, carries,
- * when they agree. When they do not, none, and the whole chain counts:
- * the stricter reading, which a message naming its task moves on from. */
+ * when they agree. When each carries a task but not the same one (a
+ * coordinator hearing back from two parallel tasks at once), the one
+ * started latest: the turn is that task's next step, and the person's
+ * budget still bounds the whole chain whatever any task is called
+ * (GitHub 596). When any of them carries none, none, and the whole chain
+ * counts: the stricter reading, which a message naming its task moves on
+ * from. */
 function burstTask(laneId: string, items: ReadonlyArray<{ messageId?: string; chain?: number; chainTask?: ChainTask }>, current?: ChainTask, from = 0): ChainTask | undefined {
   if (!burstChain(laneId, items, from)) return undefined;
   const carried = [
@@ -13765,12 +13841,31 @@ function burstTask(laneId: string, items: ReadonlyArray<{ messageId?: string; ch
     ...items.flatMap((item) => (item.chain ? [item.chainTask] : !item.messageId ? [chainTasks.get(laneId)] : [])),
   ];
   const [first] = carried;
-  return first && carried.every((task) => task?.name === first.name && task.from === first.from) ? first : undefined;
+  if (!first || carried.some((task) => !task)) return undefined;
+  if (carried.every((task) => task!.name === first.name && task!.from === first.from)) return first;
+  return carried.reduce((latest, task) => (task!.from > latest!.from ? task : latest), first);
+}
+
+/** The task something an agent sets going (a watcher, a routine, a
+ * job) counts under: the filing turn's own, else one of its own named for
+ * it and starting where that turn stands, so the person's budget across
+ * tasks reaches it as it reaches a handoff (GitHub 596). */
+function filedTask(laneId: string, kind: string, name: string): ChainTask {
+  return chainTasks.get(laneId) ?? { name: `${kind}: ${chainName(name)}`.slice(0, MAX_TASK_NAME_CHARS), from: agentChain.get(laneId) ?? 0 };
+}
+
+/** Whether something an agent set going, at this place in the chain and
+ * on this task, is past a bound: the chain limit, the task's run, or the
+ * person's budget, as a handoff is judged (chainPast). */
+function filedPast(depth: number, task: ChainTask | undefined): boolean {
+  return chainPast(depth, task, agentLimit(), agentBudget()) !== null;
 }
 
 /** Why a routine or a watcher an agent filed skipped this run. */
-function chainHeld(subject: string): string {
-  return chainLimitText(subject, agentLimit());
+function chainHeld(subject: string, depth = 0, task?: ChainTask): string {
+  const bound = chainPast(depth, task, agentLimit(), agentBudget());
+  if (!bound || bound === "limit") return chainLimitText(subject, agentLimit());
+  return chainHoldText(subject, { bound, limit: agentLimit(), budget: agentBudget(), ...(bound === "task" && task ? { task: task.name } : {}) });
 }
 
 /** A chain held at MAX_AGENT_CHAIN, recorded once in the conversation
@@ -15125,7 +15220,7 @@ async function offerJob(jobId: string): Promise<Job | null> {
   const free = enginePauses.any() ? everyone.filter((c) => !pauseHolding(store.bot(c.id)!)) : everyone;
   const agent = nextFor(job, free);
   if (!agent && free.length < everyone.length && nextFor(job, everyone)) jobsPaused.add(job.id);
-  if (chainPastLimit(job.chain ?? 0)) {
+  if (filedPast(job.chain ?? 0, job.chainTask)) {
     const held = jobs.finish(job.id, {
       ok: false,
       result: chainLimitText(`A job offer from the job board to ${chainName(agent?.name ?? "an available agent")} was not delivered.`, agentLimit(), chainExcerpt(job.title, redactSecrets)),
@@ -15148,7 +15243,7 @@ async function offerJob(jobId: string): Promise<Job | null> {
   openJobs.set(laneId, job.id);
   broadcast({ kind: "jobs" });
   broadcast({ kind: "bot", bot: clientBot(store.bot(agent.id)) });
-  await startTurn(agent.id, offerText(job), { taskId: laneId, ...(job.chain ? { chain: job.chain } : {}) }).catch((e) => {
+  await startTurn(agent.id, offerText(job), { taskId: laneId, ...(job.chain ? { chain: job.chain, ...(job.chainTask ? { chainTask: job.chainTask } : {}) } : {}) }).catch((e) => {
     openJobs.delete(laneId);
     jobs.finish(job.id, {
       ok: false,
@@ -16172,7 +16267,7 @@ function closeRun(threadId: string, outcome: { ok: boolean; summary?: string; er
 async function runRoutineNow(routine: Routine, manual: boolean): Promise<void> {
   if (drain.on) throw Object.assign(new Error("Bloks is finishing what is running before it restarts. Run this again once it is back."), { status: 503 });
   // the person running it by hand starts it over (MAX_AGENT_CHAIN)
-  if (routine.chain) routines.patch(routine.id, { chain: undefined });
+  if (routine.chain) routines.patch(routine.id, { chain: undefined, chainTask: undefined });
   // A hand-run is still a run. It is how anybody checks that a
   // routine does what they meant, so it belongs in the history at
   // least as much as the scheduled ones do.
@@ -17407,10 +17502,10 @@ async function runDueRoutines() {
       const laneId = workLaneId(bot.id, routine.thread);
       if (!laneId) continue;
       // A blocked attempt is a record, not a consumed scheduled slot.
-      if (chainPastLimit(routine.chain ?? 0)) {
+      if (filedPast(routine.chain ?? 0, routine.chainTask)) {
         // A one-time routine has no next time to wait for, so the person
         // is told the one way it still runs.
-        const why = chainHeld(`The routine ${chainName(routine.name ?? "without a name")} did not start a scheduled turn for ${chainName(bot.name)}.`)
+        const why = chainHeld(`The routine ${chainName(routine.name ?? "without a name")} did not start a scheduled turn for ${chainName(bot.name)}.`, routine.chain ?? 0, routine.chainTask)
           + (routine.repeat === "once" ? " A one-time routine past its missed-run grace runs only by hand." : "");
         const slot = lastScheduledBefore(routine, now)!;
         if (routines.holdRun(routine.id, slot.getTime(), laneId, why)) {
@@ -17443,7 +17538,7 @@ async function runDueRoutines() {
         taskId: laneId,
         computerOverride: routine.runsOn,
         routine: routineMark(routine, false),
-        ...(routine.chain ? { chain: routine.chain } : {}),
+        ...(routine.chain ? { chain: routine.chain, ...(routine.chainTask ? { chainTask: routine.chainTask } : {}) } : {}),
       }).catch((e) => {
         // it never even started; that is a finished run, not a hung one
         closeRun(laneId, {
@@ -20353,7 +20448,7 @@ function applyModelInstruction(botId: string, laneId: string, rawId: unknown, se
       ok: false,
       ask: true,
       message: message.id,
-      note: `Nothing changed: the owner's message is not one instruction Bloks can carry out (${parsed.reason}). Ask them in your reply which agents to change and to which model, in one plain sentence.`,
+      note: `Nothing changed: the owner's message is not one instruction Bloks can carry out (${parsed.reason}). If the request is clear in context, use a supported action within the authority already given; check uncertain effects before repeating anything. Otherwise ask only what is unclear. Respect negation, permission denials, limits and owner-only actions.`,
     });
   }
   const world = modelWorld();
@@ -22267,7 +22362,7 @@ function steerLane(
   bot: BotRecord,
   lane: TaskRecord,
   text: string,
-  options: { admission?: DirectAdmission; replyTo?: ReplyRef; mentioned?: Mentioned; personal?: boolean; from?: { botId: string; name: string; laneId?: string }; fromTelegram?: boolean; telegramBinding?: Message["telegramBinding"]; telegramPerson?: TelegramSender; telegramDelegate?: TelegramSender; telegramGroup?: TelegramOwnerGroup; delivery?: Delivery; moving?: string } = {},
+  options: { receipt?: AgentSteerReceipt; admission?: DirectAdmission; replyTo?: ReplyRef; mentioned?: Mentioned; personal?: boolean; from?: { botId: string; name: string; laneId?: string }; fromTelegram?: boolean; telegramBinding?: Message["telegramBinding"]; telegramPerson?: TelegramSender; telegramDelegate?: TelegramSender; telegramGroup?: TelegramOwnerGroup; delivery?: Delivery; moving?: string } = {},
 ): Promise<Message | null> {
   const previous = steerAttempts.get(lane.id);
   if (!previous && laneInstance(bot, lane.id)?.driverKind !== "codex") return steerOne(bot, lane, text, options);
@@ -22294,7 +22389,7 @@ async function steerOne(
   bot: BotRecord,
   lane: TaskRecord,
   text: string,
-  options: { admission?: DirectAdmission; replyTo?: ReplyRef; mentioned?: Mentioned; personal?: boolean; from?: { botId: string; name: string; laneId?: string }; fromTelegram?: boolean; telegramBinding?: Message["telegramBinding"]; telegramPerson?: TelegramSender; telegramDelegate?: TelegramSender; telegramGroup?: TelegramOwnerGroup; delivery?: Delivery; moving?: string } = {},
+  options: { receipt?: AgentSteerReceipt; admission?: DirectAdmission; replyTo?: ReplyRef; mentioned?: Mentioned; personal?: boolean; from?: { botId: string; name: string; laneId?: string }; fromTelegram?: boolean; telegramBinding?: Message["telegramBinding"]; telegramPerson?: TelegramSender; telegramDelegate?: TelegramSender; telegramGroup?: TelegramOwnerGroup; delivery?: Delivery; moving?: string } = {},
 ): Promise<Message | null> {
   // an agent's words reach the engine framed, so they are never a command
   if (commandTurns.has(lane.id) || (!options.telegramPerson && !options.from && acceptingNative(bot, lane.id) && commandFor(text, acceptingNative(bot, lane.id)!))) return null;
@@ -22376,10 +22471,14 @@ async function steerOne(
     try {
       taking = adapter.steerTurn(lane.id, words, {
         ...(names.length ? { skillNames: names } : {}),
-        ...(sourceTurnId ? { onAccepted: (acceptedTurnId: string) => { if (acceptedTurnId === sourceTurnId) joinedTurnId = sourceTurnId; } } : {}),
+        ...(sourceTurnId ? { onAccepted: (acceptedTurnId: string) => { if (acceptedTurnId === sourceTurnId) joinedTurnId = sourceTurnId; } }
+          : options.receipt ? { onAccepted: () => { options.receipt!.accepted = true; } } : {}),
         // Ask the driver to tell an explicit refusal from a lost receipt
         // for every steer, so an uncertain one at least holds the finish.
-        onDispatch: () => options.admission?.beforeEffect(),
+        onDispatch: () => {
+          options.admission?.beforeEffect();
+          if (options.receipt) options.receipt.dispatched = true;
+        },
         onUnread,
       }).catch(uncertain);
     } catch (error) {
@@ -22848,6 +22947,15 @@ async function sendWaitingNow(bot: BotRecord, lane: TaskRecord, only?: string): 
   return "stopped";
 }
 
+// The adapter can take a message without a matching engine receipt.
+type AgentSteerReceipt = { dispatched?: true; accepted?: true };
+
+function directNote(note = "", queued = false, reserved = false): string {
+  if (queued && !reserved) return [note, "Keep the disputed step open. If this may arrive too late and you can reach someone you know has authority to intervene, ask them to hold only that step. Silence is not approval."].filter(Boolean).join(" ");
+  const limit = queued ? "You can’t send another message this turn." : "";
+  return [note, limit, "If a step depends on a review, wait for an explicit answer before taking it. Silence is not approval."].filter(Boolean).join(" ");
+}
+
 /** Per-request observation at recipient admission, used only by the final say. */
 interface DirectAdmission {
   beforeEffect(): void;
@@ -22917,8 +23025,8 @@ async function sendUserMessage(
   const admission = options.guardedAdmission?.(lane);
   // A kept-back message's receipt is fixed the moment it is admitted, so
   // what the sender is told goes in with the admission rather than after.
-  const noting = (note: string): DirectAdmission | undefined =>
-    admission && { beforeEffect: () => admission.beforeEffect(), accepted: (kind) => admission.accepted(kind, note) };
+  const noting = (note: () => string): DirectAdmission | undefined =>
+    admission && { beforeEffect: () => admission.beforeEffect(), accepted: (kind) => admission.accepted(kind, note()) };
   // waiting behind a turn or not, it was said to this agent now
   const yours = Boolean(options.yours && !options.from);
   if (yours) withYou({ bot });
@@ -23021,16 +23129,21 @@ async function sendUserMessage(
     // agent's message does, and the sender is told why.
     let notJoined = "";
     let askedEngine = false;
+    const receipt: AgentSteerReceipt = {};
     if (options.from && options.now && lane.busy) {
       const why = mayJoin(options.from.botId, bot, lane);
       askedEngine = !why;
-      const joined = `${bot.name} is in the middle of a turn and reads this after the step it is on.`;
-      const steered = why ? null : await steerLane(bot, lane, text, { replyTo: options.replyTo, from: options.from, personal: false, admission: noting(joined) });
+      const joined = () => receipt.accepted
+        ? "The engine accepted the message. Check the work before assuming it changed."
+        : "Delivery is unconfirmed. Do not resend. Check for effects in the work.";
+      const steered = why ? null : await steerLane(bot, lane, text, { replyTo: options.replyTo, from: options.from, personal: false, admission: noting(joined), receipt });
       if (steered) {
         heard();
-        return { ok: true, steered: true, taskId: lane.id, lane: lane.title, note: joined };
+        return { ok: true, steered: true, taskId: lane.id, lane: lane.title, note: joined() };
       }
-      notJoined = ` It did not join that turn: ${why ?? `${bot.name}'s turn could not take words mid-turn just then`}.`;
+      notJoined = receipt.dispatched
+        ? "Delivery to the running turn is unconfirmed. A copy queued, so this may run twice. Do not resend. Check for earlier effects."
+        : ` It did not join that turn: ${why ?? `${bot.name}'s turn could not take words mid-turn just then`}.`;
     }
     // Said to the sender too: an agent that thought its "stop" landed would
     // carry on as if the other had stopped (GitHub 141).
@@ -23043,12 +23156,12 @@ async function sendUserMessage(
       : lane.busy
         ? `${bot.name} is in the middle of a turn; this waits until that turn ends.`
         : `Messages said to ${bot.name} before this one are still waiting to go; this goes with them.`;
-    const stop =
-      lane.busy && options.from && mayStop(options.from.botId, bot.id) ? ` To stop it now, use \`bloks stop ${bot.id} "<why>"\`.` : "";
-    const takeBack = options.from ? ` To take back your messages while they wait, use \`bloks take-back ${bot.id}\`.` : "";
-    const note = waits + notJoined + stop + takeBack;
+    const takeBack = !options.from ? "" : options.guardedAdmission
+      ? ` In a later turn, if your messages are still waiting, you can take them back with \`bloks take-back ${bot.id}\`.`
+      : ` To take back your messages while they wait, use \`bloks take-back ${bot.id}\`.`;
+    const note = receipt.dispatched ? notJoined : waits + notJoined + takeBack;
     queueOnLane(bot.id, lane.id, text, {
-      replyTo: options.replyTo, mentioned: options.mentioned, from: options.from, personal: options.personal, chain: options.chain?.depth, chainTask: options.chain?.task, admission: noting(note),
+      replyTo: options.replyTo, mentioned: options.mentioned, from: options.from, personal: options.personal, chain: options.chain?.depth, chainTask: options.chain?.task, admission: noting(() => note),
       ...(drain.on && yours ? { waitsFor: "restart" as const } : paused ? { waitsFor: "pause" as const, waitsUntil: paused.until } : {}),
       ...(delivery ? { delivery } : {}),
       onQueued: options.onQueued,
@@ -24292,7 +24405,7 @@ function configStatus() {
     // on unless turned off: each agent's memory tidied once a night
     memory: { tidy: cfg.memory?.tidy !== false },
     // the budget across separate tasks is null until the person allows one
-    agents: { turnLimit: agentLimit(), taskBudget: agentBudget() },
+    agents: { turnLimit: agentLimit(), taskBudget: agentBudget(), turnChanges: turnChangesNow() },
     // on unless turned off, and who leads incidents (server/incidents.ts)
     incidents: deskStatus(),
     // what happens to words sent mid-turn, for agents that have not chosen
@@ -27051,8 +27164,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       if (direct && direct[1] !== asAgent.botId) reservedDirect = true;
       else return json(res, 429, {
         error: asAgent.report
-          ? "this turn has made its twelve changes and sent its one kept-back message. Finish up and say what you did in your reply."
-          : "this turn has made its twelve changes. One direct message to another agent remains, kept back so you can say what you did.",
+          ? `this turn has made its ${changesInWords(asAgent.budget)} changes. ${keptBackStatus(asAgent.report)} Retry the original with the same words and destination to check its receipt; do not send a replacement. Finish up and say what you did in your reply.`
+          : `this turn has made its ${changesInWords(asAgent.budget)} changes. One direct message to another agent remains, kept back so you can say what you did.`,
       });
     }
   }
@@ -28377,7 +28490,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         // The omitted selector is stable, even if General or lane state changes.
         const identity = JSON.stringify([m[1], text, requestedTask ?? null, replyTo ?? null, now, ...(named.name ? [named.name] : [])]);
         if (asAgent.report) {
-          if (asAgent.report.identity !== identity) return json(res, 429, { error: keptBackRefusal(asAgent.report) });
+          if (asAgent.report.identity !== identity) return json(res, 429, { error: keptBackRefusal(asAgent.report, asAgent.budget) });
           const receipt = asAgent.report.response;
           return json(res, receipt.status, receipt.body);
         }
@@ -28452,7 +28565,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
                   ok: true, ...destination,
                   ...(kind === "queued" ? { queued: true } : {}),
                   ...(kind === "steered" ? { steered: true } : {}),
-                  ...(said || closed ? { note: [said, closed].filter(Boolean).join(" ") } : {}),
+                  note: directNote([said, closed].filter(Boolean).join(" "), kind === "queued", true),
                   ...(closed ? { laneClosed: true } : {}),
                 } };
                 held.response = admitted;
@@ -28594,7 +28707,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       const receipt = closedNote
         ? { ...result, laneClosed: true, note: result.note ? `${result.note} ${closedNote}` : closedNote }
         : result;
-      return json(res, 202, warning ? { ...receipt, engine: warning } : receipt);
+      const answer = from ? { ...receipt, note: directNote(receipt.note, result.queued || Boolean(waiting)) } : receipt;
+      return json(res, 202, warning ? { ...answer, engine: warning } : answer);
     }
     // ── task lanes ──
     // ── voices: how agents sound ──
@@ -30497,6 +30611,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       return json(res, 200, { ok: true, topics: workspace.listMemoryTopics(m[1]) });
     }
 
+    // ── the Library and its canvases (server/library-routes.ts) ──
+    // The owner's, from this computer or a device of their own, and an
+    // agent's on the few routes its rule list names (reading the Library,
+    // reading and adding to a canvas); never a member's.
+    if (path === "/api/library" || path.startsWith("/api/library/") || path === "/api/canvases" || path.startsWith("/api/canvases/")) {
+      if (!asAgent && (local ? namesMember() : !ownerDevice)) return json(res, 403, { error: "the Library is the owner's" });
+      const answered = await libraryRoute(method, path, url, (max) => readBody(req, max), (max) => readBytes(req, max), libraryDeps(asAgent ? { botId: asAgent.botId } : null));
+      if (answered && "bytes" in answered) {
+        res.writeHead(answered.status, { ...answered.headers, "content-length": String(answered.bytes.length) });
+        return void res.end(answered.bytes);
+      }
+      if (answered) return json(res, answered.status, answered.body);
+    }
+
     // ── notes pinned to a place in a deliverable ──
     // Ahead of the artifact route below, which matches anything after
     // the name and would otherwise swallow these.
@@ -31101,6 +31229,23 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       const fresh = store.bot(bot.id)!;
       broadcast({ kind: "bot", bot: clientBot(fresh) });
       return json(res, 201, { bot: { ...clientBot(fresh), ...laneFor(task.id) }, seq: frameSeq });
+    }
+    // A team agent's shared conversation, brought back. Before 3.2.16 its
+    // tab could be closed, which deleted it, and it is only ever made when
+    // someone opens it, so an owner who had closed it had no way to open
+    // it again (GitHub 567). The person's to ask for, never an agent's.
+    m = path.match(/^\/api\/bots\/([\w-]+)\/team$/);
+    if (m && method === "POST") {
+      if (asAgent) return json(res, 403, { error: "the team conversation is the person's to open" });
+      const bot = store.bot(m[1]);
+      if (!bot) return json(res, 404, { error: "no such agent" });
+      if (bot.archivedAt) return json(res, 409, { error: `${bot.name} is archived. Restore it first.` });
+      if (bot.solo) return json(res, 409, { error: `${bot.name} is kept to one person, so it has no team conversation.` });
+      const lane = store.teamLane(bot.id);
+      if (!lane) return json(res, 404, { error: "no such agent" });
+      const fresh = store.bot(bot.id)!;
+      broadcast({ kind: "bot", bot: clientBot(fresh) });
+      return json(res, 200, { bot: { ...clientBot(fresh), ...laneFor(lane.id) }, taskId: lane.id, seq: frameSeq });
     }
     m = path.match(/^\/api\/bots\/([\w-]+)\/tasks\/([\w-]+)\/activate$/);
     if (m && method === "POST") {
@@ -33753,8 +33898,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         ...made,
         createdAt: Date.now(),
         fires: [],
-        // filed from an agent's turn, its turns go on from that one's place
-        ...(asAgent ? { chain: nextAgentChain(asAgent.taskId) } : {}),
+        // filed from an agent's turn, its turns go on from that one's place,
+        // on that turn's task or one of the watcher's own (GitHub 596)
+        ...(asAgent ? { chain: nextAgentChain(asAgent.taskId), chainTask: filedTask(asAgent.taskId, "watcher", made.name ?? "") } : {}),
       };
       // A check runs a command with nobody watching. The person filing one
       // has approved it by writing it; an agent's waits for the person,
@@ -33885,10 +34031,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       if (canRun && !couldRun) w.lastError = undefined;
       // the person changing it has had their say; an agent changing it
       // carries its own turn's place (MAX_AGENT_CHAIN)
-      const wasHeld = chainPastLimit(w.chain ?? 0);
-      if (asAgent) w.chain = nextAgentChain(asAgent.taskId);
-      else delete w.chain;
-      if (wasHeld && !(chainPastLimit(w.chain ?? 0))) w.lastError = undefined;
+      const wasHeld = filedPast(w.chain ?? 0, w.chainTask);
+      if (asAgent) {
+        w.chain = nextAgentChain(asAgent.taskId);
+        w.chainTask = filedTask(asAgent.taskId, "watcher", w.name);
+      } else {
+        delete w.chain;
+        delete w.chainTask;
+      }
+      if (wasHeld && !filedPast(w.chain ?? 0, w.chainTask)) w.lastError = undefined;
       // Changed is had a say: one stopped for failing looks again on its
       // schedule, its count started over (countLook).
       if (w.failing || w.failures) {
@@ -33917,6 +34068,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       // the person looking by hand starts it over (MAX_AGENT_CHAIN)
       if (!asAgent && w.chain) {
         delete w.chain;
+        delete w.chainTask;
         saveWatchers();
       }
       return json(res, 200, await checkWatcher(w.id, true));
@@ -33966,6 +34118,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       }
       // the person's yes is a say of their own (MAX_AGENT_CHAIN)
       delete w.chain;
+      delete w.chainTask;
       settleAppCard(proposal, "Start watching");
       saveWatchers();
       syncAppDelivery();
@@ -35152,7 +35305,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       // wherever `say` to that agent would be held by the registry
       const across = hierarchyRefusal(sender, recipient, asAgent.taskId);
       if (across) return json(res, 403, { error: across });
-      const chain = chainFrom(sender, asAgent.taskId);
+      // A tab is a separate piece of work, so it is a task of its own
+      // (GitHub 596): the one it names, else its title. Its count starts
+      // here, and the person's budget across tasks still bounds the chain.
+      const namedTask = taskName(body.task);
+      if (namedTask.error) return json(res, 400, { error: namedTask.error });
+      const asTitle = typeof body.title === "string" ? taskName(body.title.replace(/\s+/g, " ").slice(0, MAX_TASK_NAME_CHARS)) : {};
+      const chain = chainFrom(sender, asAgent.taskId, namedTask.name ?? asTitle.name);
       // Refused before anything is made, and as `say` refuses, so a
       // refusal never leaves an empty tab behind. Held at the chain limit,
       // the words wait where `say`'s would have: the agent's first
@@ -35627,7 +35786,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       if (!title && !brief) return json(res, 400, { error: "a job needs something to do" });
       // posted from an agent's turn, its taker's turn is one more in that chain
       const chain = asAgent ? nextAgentChain(asAgent.taskId) : undefined;
-      const job = jobs.post({ title: title || brief.slice(0, 80), brief: brief || title, now: Date.now(), chain });
+      const chainTask = asAgent ? filedTask(asAgent.taskId, "job", title || brief) : undefined;
+      const job = jobs.post({ title: title || brief.slice(0, 80), brief: brief || title, now: Date.now(), chain, chainTask });
       record({
         at: Date.now(),
         kind: "job.posted",
@@ -37162,7 +37322,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       const untopic = clean.topicId ? scheduledTopic(bloks.get(clean.targetId)?.topics, clean.topicId) : null;
       if (untopic && !untopic.ok) return json(res, 400, { error: `this routine cannot post there: ${untopic.error}` });
       // filed from an agent's turn, its turns go on from that one's place
-      const routine = routines.create({ ...clean, ...(asAgent ? { chain: nextAgentChain(asAgent.taskId) } : {}) });
+      const routine = routines.create({ ...clean, ...(asAgent ? { chain: nextAgentChain(asAgent.taskId), chainTask: filedTask(asAgent.taskId, "routine", String(clean.name ?? clean.prompt ?? "")) } : {}) });
       if (!routine) return json(res, 507, { error: `you can have at most ${MAX_ROUTINES} routines` });
       broadcast({ kind: "routines" });
       return json(res, 201, { routine: { ...routine, summary: describeRoutine(routine) } });
@@ -37493,13 +37653,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       // each checked before anything is written.
       if (body.agents !== undefined && (
         !isRecord(body.agents) ||
-        (body.agents.turnLimit === undefined && body.agents.taskBudget === undefined) ||
+        (body.agents.turnLimit === undefined && body.agents.taskBudget === undefined && body.agents.turnChanges === undefined) ||
         (body.agents.turnLimit !== undefined && !validTurnLimit(body.agents.turnLimit))
       )) {
         return json(res, 400, { error: `agents.turnLimit must be a whole number from ${MIN_AGENT_CHAIN_LIMIT} to ${MAX_AGENT_CHAIN_LIMIT}` });
       }
       if (isRecord(body.agents) && body.agents.taskBudget !== undefined && !validTaskBudget(body.agents.taskBudget)) {
         return json(res, 400, { error: `agents.taskBudget must be a whole number from ${MIN_TASK_BUDGET} to ${MAX_TASK_BUDGET}, or null for none` });
+      }
+      // The changes a turn of the owner's own agents may make: one of two
+      // numbers, never anything in between or past them.
+      if (isRecord(body.agents) && body.agents.turnChanges !== undefined && !validTurnChanges(body.agents.turnChanges)) {
+        return json(res, 400, { error: "agents.turnChanges must be 12 or 24" });
       }
       // The incident desk: a switch, and who leads, which has to be
       // someone who is here or one of the two words.
@@ -37627,10 +37792,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         }
       }
       if (isRecord(body.agents)) {
-        const { turnLimit, taskBudget } = body.agents;
+        const { turnLimit, taskBudget, turnChanges } = body.agents;
         Object.assign(cfg, saveConfig({ agents: {
           ...(turnLimit !== undefined ? { turnLimit: turnLimit as number } : {}),
           ...(taskBudget !== undefined ? { taskBudget: taskBudget as number | null } : {}),
+          ...(turnChanges !== undefined ? { turnChanges: turnChanges as number } : {}),
         } }));
         wroteSomething = true;
       }
