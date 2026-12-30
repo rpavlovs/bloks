@@ -1356,7 +1356,7 @@ const COMMANDS = {
   fresh: {
     use: "fresh",
     about:
-      "start a fresh engine session in the conversation you are in, once this turn ends: the transcript stays, but your next turn begins without the old context. Put anything you need to keep in memory first",
+      "start a fresh engine session in the conversation you are in, once this turn ends: the transcript stays, but your next turn begins without the old context.",
     run: async () => {
       const me = await request("GET", "/api/agent/whoami");
       return request("POST", `/api/bots/${me.botId}/tasks/${me.taskId}/fresh`);
@@ -1377,7 +1377,7 @@ const COMMANDS = {
     use: "summary [--clear]",
     about:
       "what the older messages of the conversation you are in were summarised into, if they were. --clear drops a summary that is stale or wrong: " +
-      "the transcript stays, and your next turn replays it and summarises again when it fills up. Keep anything the summary held that you still need in memory first",
+      "the transcript stays, and your next turn replays it and summarises again when it fills up.",
     run: async (args) => {
       if (args.some((arg) => arg !== "--clear")) throw new Error("summary takes only --clear");
       const me = await request("GET", "/api/agent/whoami");

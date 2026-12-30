@@ -364,6 +364,9 @@ export interface SendTurnInput {
    * harness grants its own workspace (memory lives there) so an agent
    * with a custom working folder can still keep notes. */
   extraDirs?: string[];
+  /** Offer the built-in tools for agent memory unless the workspace
+   * has switched it off. Searching conversations is independent. */
+  agentMemory?: boolean;
   /** Folders this turn's file tools may not read or change, even with a
    * yes: in a member's private conversation, the agent's own workspace
    * and every other person's folder (GitHub 431). A driver whose engine

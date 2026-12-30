@@ -1762,6 +1762,24 @@ export function MemoryPlace() {
   // left of the page: the shared memory, what agents know about you, and
   // the agents, picked from a menu since there can be any number of them.
   const folded = useColumnFolded("memory", MEMORY_COLUMN);
+  // About you is a separate choice. Keep it available without mounting
+  // any of the editors or searches for paused files.
+  if (!state.config) return null;
+  if (state.config.memory?.enabled === false) {
+    return (
+      <main className="min-w-0 flex-1 overflow-y-auto bg-background">
+        <div className="mx-auto w-full max-w-[1080px] px-6 pb-20 pt-10 max-md:pt-16 lg:px-12">
+          <div className="mb-8 flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4 text-body">
+            <span>{t("memoryPlace.agentMemoryOff")}</span>
+            <Button variant="outline" size="sm" onClick={() => dispatch({ type: "toggleAppSettings", open: true, page: "behaviour" })}>
+              {t("memoryPlace.settingsBehaviour")}
+            </Button>
+          </div>
+          <AboutYouPage />
+        </div>
+      </main>
+    );
+  }
   const switcher = folded ? (
     <SideSwitch
       column="memory"

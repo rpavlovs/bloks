@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { startHarness, type Harness } from "./helpers/server.ts";
+import { agentOn, fakeProvider, idle, messagesOf } from "./helpers/turns.ts";
 import { MAX_MESSAGE_CHARS, MAX_NAME_CHARS, MAX_TITLE_CHARS } from "../server/limits.ts";
 
 let h: Harness;
@@ -2349,6 +2350,75 @@ describe("workspace memory and working folders", () => {
     assert.equal(saved.ok, true);
     const read = await h.json(`/api/bots/${botId}/memory`);
     assert.match(read.text, /short answers/);
+  });
+
+  test("pausing agent memory leaves conversations, profile notes and the saved files intact", async (t) => {
+    // Capture what actually reaches a model, including its tool list.
+    const provider = await fakeProvider(t);
+    provider.state.answerAtOnce = true;
+    const app = await startHarness();
+    t.after(() => app.stop());
+    const ada = await agentOn(app, provider.port, "Ada");
+    const agent = `/api/bots/${ada.id}`;
+    const memory = `${agent}/memory`;
+    const put = (path: string, value: unknown) => app.json(path, { method: "PUT", body: JSON.stringify(value) });
+    const turn = async (id: string, text: string) => {
+      await app.json(`/api/bots/${id}/messages`, { method: "POST", body: JSON.stringify({ text }) });
+      assert.ok(await waitFor(async () => provider.state.calls.find((c) => c.includes(text)) ?? null));
+      assert.ok(await idle(app, { id }));
+      return provider.state.calls.find((c) => c.includes(text))!;
+    };
+
+    assert.equal((await app.json("/api/config")).memory.enabled, true);
+    await put(memory, { text: "lilacnotebook" });
+    // Give automatic recall enough distinct sections to rank the match.
+    const garden = [
+      "## Events", "The cedarorchard apple blossom festival is held at violetmeadow.",
+      "## Tools", "Keep the rake in the shed.", "## Seeds", "Sow peas early in spring.",
+      "## Water", "Check the pump each Friday.", "## Wildlife", "Leave space for pollinators.",
+    ].join("\n");
+    await put(`${memory}/topics/garden.md`, { text: garden });
+    await put("/api/memory/shared", { text: "amberlantern" });
+    await app.json("/api/profile/notes", { method: "POST", body: JSON.stringify({ text: "Use slatepencil for drawings." }) });
+    const on = await turn(ada.id, "cedarorchard apple blossom festival chatquartz");
+    for (const word of ["lilacnotebook", "violetmeadow", "amberlantern", "memory_read", "memory_write"]) {
+      assert.ok(on.includes(word), word);
+    }
+    const journal = await app.json(`${memory}/journal`);
+    await put("/api/config", { memory: { tidy: false } });
+    const off = await put("/api/config", { memory: { enabled: false } });
+    assert.deepEqual(off.memory, { enabled: false, tidy: false });
+    assert.equal(off.recall.beforeTurn, true);
+    for (const [method, path] of [
+      ["GET", memory], ["PUT", memory], ["DELETE", `${memory}/topics/garden.md`],
+      ["GET", "/api/memory/shared"], ["PUT", "/api/memory/shared"], ["GET", "/api/memory/search?q=amberlantern"],
+      ["POST", `${memory}/tidy`], ["POST", `${memory}/journal/${journal.entries[0].id}/undo`],
+    ]) {
+      const res = await app.fetch(path, { method, ...(method === "PUT" ? { body: JSON.stringify({ text: "replacement" }) } : {}) });
+      assert.equal(res.status, 403, path);
+    }
+    assert.deepEqual((await app.json(`${agent}/recall?q=violetmeadow`)).hits, []);
+    assert.ok((await app.json(`${agent}/recall?q=chatquartz`)).hits.length);
+    assert.ok((await messagesOf(app, ada)).some((m) => m.text?.includes("chatquartz")));
+
+    await app.json(`${agent}/tasks`, { method: "POST", body: JSON.stringify({ title: "Another chat" }) });
+    const newAgent = await agentOn(app, provider.port, "Kit");
+    for (const sent of [await turn(ada.id, "Revisit cedarorchard apple blossom festival"), await turn(newAgent.id, "Describe cedarorchard apple blossom festival")]) {
+      assert.doesNotMatch(sent, /lilacnotebook|violetmeadow|amberlantern|memory_read|memory_write|You keep persistent memory/);
+      assert.match(sent, /slatepencil/);
+      assert.match(sent, /search_history/);
+    }
+    const dir = join(app.home, ".bloks", "workspaces", newAgent.id);
+    assert.ok(existsSync(dir));
+    assert.equal(existsSync(join(dir, "MEMORY.md")), false);
+    assert.equal(existsSync(join(dir, "memory")), false);
+
+    const resumed = await put("/api/config", { memory: { enabled: true } });
+    assert.deepEqual(resumed.memory, { enabled: true, tidy: false });
+    assert.deepEqual(await app.json(`${memory}/journal`), journal);
+    assert.equal((await app.json(memory)).text, "lilacnotebook");
+    assert.equal((await app.json("/api/memory/shared")).text, "amberlantern");
+    assert.ok((await app.json(`${agent}/recall?q=violetmeadow`)).hits.length);
   });
 
   test("memory topics refuse traversal in any encoding", async () => {

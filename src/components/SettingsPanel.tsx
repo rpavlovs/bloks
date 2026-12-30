@@ -500,7 +500,7 @@ export function AgentSettingsPage({ bot }: { bot: Bot }) {
               </Section>
 
               <Section id="memory" title={t("common.memory")}>
-                <MemorySummary bot={bot} />
+                {state.config && state.config.memory?.enabled !== false && <MemorySummary bot={bot} />}
                 <Group>
                   <RecallRow bot={bot} patch={patch} />
                 </Group>

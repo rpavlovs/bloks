@@ -1063,7 +1063,10 @@ export function openAiCompatDriver(spec: ProviderSpec, access?: CompatAccess): P
       ) => {
         const computer = turn.integrations?.computer;
         const sandbox = turn.integrations?.sandbox;
-        const tools = toolSchemas(Boolean(computer), Boolean(sandbox));
+        const schemas = toolSchemas(Boolean(computer), Boolean(sandbox));
+        const tools = turn.agentMemory === false
+          ? schemas.filter((t) => t.function.name !== "memory_read" && t.function.name !== "memory_write")
+          : schemas;
         if (turn.routesTopics) tools.push(MOVE_TO_TOPIC);
         if (turn.reply) tools.push({ type: "function", function: { name: PERSON_REPLY_TOOL.name, description: PERSON_REPLY_TOOL.description, parameters: PERSON_REPLY_TOOL.inputSchema } });
         // The connectors, as callable tools rather than a rumor. The CLI
