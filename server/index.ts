@@ -4911,7 +4911,7 @@ async function tidyMemory(botId: string, manual: boolean): Promise<TidyRun> {
       } else {
         try {
           const prompt = tidyPrompt({ agent: bot.name, text: memoryNext, today, notes: profileNotes.kept().map((note) => note.text) });
-          const plan = parsePlan(await withDeadline(engine.generateText(prompt, { quick: true }), TIDY_MODEL_MS), memoryNext);
+          const plan = parsePlan(await withDeadline(engine.generateText(prompt, { quick: true, assertMemoryCurrent: memoryGuard(generation) }), TIDY_MODEL_MS), memoryNext);
           if (plan) applied = applyPlan(memoryNext, plan);
           else run.note = "The model's answer was not a list of edits, so only notes past their date were looked at.";
         } catch (error) {
@@ -27442,6 +27442,7 @@ async function serveMove(req: IncomingMessage, res: ServerResponse, method: stri
 /** The workspace as an export reads it: what the store holds now, the
  * people it knows, and the keys it has saved, for taking out by value. */
 function exportSource(): ExportSource {
+  const generation = memoryGeneration;
   return {
     bots: store.bots,
     messages: (threadId) => store.messagesFor(threadId),
@@ -27452,7 +27453,8 @@ function exportSource(): ExportSource {
     home: homedir(),
     privateReadable: invites.joiningSettings().privateReadable,
     personName: (personId) => people.person(personId)?.name ?? null,
-    memory: (botId) => memoryEnabled() ? workspace.readMemoryFile(botId).text || null : null,
+    memoryEnabled: () => memoryEnabled() && generation === memoryGeneration,
+    memory: (botId) => workspace.readMemoryFile(botId).text || null,
     price: (completed) => turnPrice(completed).cost,
     busy: (threadId) => Boolean(store.taskByThread(threadId)?.task.busy),
   };

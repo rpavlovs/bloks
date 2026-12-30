@@ -891,7 +891,7 @@ export function openAiCompatDriver(spec: ProviderSpec, access?: CompatAccess): P
       const complete = async (
         messages: Array<{ role: string; content: string | ReturnType<typeof withImages> }>,
         model: string,
-        opts: { stream: boolean; signal?: AbortSignal; onDelta?: (d: string) => void; tags?: CallTags; boundary?: { before: () => void; accepted: () => void }; effort?: Effort },
+        opts: { stream: boolean; signal?: AbortSignal; onDelta?: (d: string) => void; tags?: CallTags; boundary?: { before: () => void; accepted?: () => void }; effort?: Effort },
       ): Promise<{ text: string; usage: Usage | null }> => {
         const thinking = opts.effort ? { reasoning_effort: opts.effort } : {};
         const res = await send(`${config.url}/chat/completions`, {
@@ -906,7 +906,7 @@ export function openAiCompatDriver(spec: ProviderSpec, access?: CompatAccess): P
         }
         if (!opts.stream) {
           const json: any = await res.json();
-          if (Array.isArray(json?.choices)) opts.boundary?.accepted();
+          if (Array.isArray(json?.choices)) opts.boundary?.accepted?.();
           return { text: json.choices?.[0]?.message?.content ?? "", usage: readUsage(json.usage, priced) };
         }
         let text = "";
@@ -959,7 +959,7 @@ export function openAiCompatDriver(spec: ProviderSpec, access?: CompatAccess): P
             }
             // some gateways surface provider failures inside the stream
             if (chunk.error) throw new Error(scrubbed(String(chunk.error.message ?? chunk.error)).slice(0, 200));
-            if (Array.isArray(chunk.choices) || chunk.usage) opts.boundary?.accepted();
+            if (Array.isArray(chunk.choices) || chunk.usage) opts.boundary?.accepted?.();
             const delta = chunk.choices?.[0]?.delta?.content;
             if (delta) {
               text += delta;
@@ -1129,6 +1129,8 @@ export function openAiCompatDriver(spec: ProviderSpec, access?: CompatAccess): P
 
           messages.push(message);
           for (const call of calls) {
+            // A previous call in this batch may have waited on a person.
+            turn.assertMemoryCurrent?.();
             const name = call.function?.name ?? "tool";
             let args: any = {};
             let parsed = true;
@@ -1553,9 +1555,10 @@ export function openAiCompatDriver(spec: ProviderSpec, access?: CompatAccess): P
         },
         // A one-shot is Bloks' own bookkeeping (a summary, a tidy, a title)
         // unless the caller says somebody is waiting on it.
-        generateText: async (prompt: string, options?: { work?: CallTags["work"] }) => {
+        generateText: async (prompt, options) => {
           const { text } = await complete([{ role: "user", content: prompt }], spec.small || models.default, {
             stream: false,
+            boundary: options?.assertMemoryCurrent && { before: options.assertMemoryCurrent },
             tags: { work: options?.work ?? "automation" },
           });
           return text;

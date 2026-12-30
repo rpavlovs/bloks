@@ -2421,9 +2421,13 @@ describe("workspace memory and working folders", () => {
     assert.ok((await app.json(`${agent}/recall?q=violetmeadow`)).hits.length);
   });
 
-  test("an answer to a pending question cannot resend notes after memory is paused", async (t) => {
+  for (const resume of [false, true]) test(`an answer to a pending question cannot reuse notes after a pause${resume ? " and resume" : ""}`, async (t) => {
     const provider = await fakeProvider(t);
     provider.state.askOn = "DECIDE-SHIP";
+    provider.state.afterAsk.push({
+      id: "call-2", type: "function",
+      function: { name: "memory_write", arguments: JSON.stringify({ file: "MEMORY.md", text: "stale" }) },
+    });
     provider.state.answerAtOnce = true;
     const app = await startHarness();
     t.after(() => app.stop());
@@ -2435,12 +2439,17 @@ describe("workspace memory and working folders", () => {
     assert.ok(card);
     assert.equal(provider.sent("lilacnotebook"), 1);
     await app.json("/api/config", { method: "PUT", body: JSON.stringify({ memory: { enabled: false } }) });
+    if (resume) {
+      await app.json("/api/config", { method: "PUT", body: JSON.stringify({ memory: { enabled: true } }) });
+      await app.json(`${path}/memory`, { method: "PUT", body: JSON.stringify({ text: "new notes" }) });
+    }
     await app.json(`${path}/respond`, {
       method: "POST",
       body: JSON.stringify({ requestId: card.requestId, behavior: "answer", message: "Yes" }),
     });
     assert.ok(await idle(app, bot));
     assert.equal(provider.sent("DECIDE-SHIP"), 1);
+    if (resume) assert.equal((await app.json(`${path}/memory`)).text, "new notes");
     assert.ok((await messagesOf(app, bot)).some((m) => m.text?.includes("Agent memory changed")));
   });
 

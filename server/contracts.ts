@@ -697,7 +697,7 @@ export interface ProviderInstance {
    * `quick` is for an answer someone is waiting on as they type: the
    * engine skips any thinking it would do before writing, which it may
    * ignore when it has none to skip. */
-  generateText?(prompt: string, options?: { quick?: boolean; work?: import("./bloks-ai.ts").WorkTag }): Promise<string>;
+  generateText?(prompt: string, options?: { quick?: boolean; work?: import("./bloks-ai.ts").WorkTag; assertMemoryCurrent?: () => void }): Promise<string>;
   /** Whether generateText runs on a model its provider names as small and
    * cheap, rather than the engine's main one. What a decision made on
    * every message is allowed to use (server/delivery.ts); a slower or
