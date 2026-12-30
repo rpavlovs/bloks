@@ -254,8 +254,8 @@ export interface ExportSource {
   privateReadable: boolean;
   /** A member's name, for their conversation's label. */
   personName(personId: string): string | null;
-  /** An agent's MEMORY.md. */
-  memory(botId: string): string | null;
+  /** An agent's MEMORY.md. Absent when the workspace has memory off. */
+  memory?(botId: string): string | null;
   /** A settled turn's price when its engine put none on it: the harness's
    * estimate from its tokens. Absent, such a turn has no cost. */
   price?: (completed: Extract<RuntimeEvent, { type: "turn.completed" }>) => number | null;
@@ -342,7 +342,7 @@ export function diskSource(dataDir: string, home: string = homedir()): ExportSou
     home,
     privateReadable: joining.privateReadable === true,
     personName: (id) => persons.get(id) || null,
-    memory: (botId) => {
+    memory: cfg.memory?.enabled === false ? undefined : (botId) => {
       if (!ID.test(botId)) return null;
       try {
         return readFileSync(join(dataDir, "workspaces", botId, "MEMORY.md"), "utf8");
@@ -1623,7 +1623,7 @@ function systemOf(bot: BotRecord, choice: ExportChoice, source: ExportSource): s
     parts.push(intro);
   }
   if (choice.include.memory) {
-    const memory = source.memory(bot.id)?.trim();
+    const memory = source.memory?.(bot.id)?.trim();
     if (memory) parts.push(`Your memory:\n\n${memory}`);
   }
   return parts.length ? parts.join("\n\n") : null;

@@ -1309,7 +1309,7 @@ const COMMANDS = {
   memory: {
     use: "memory [--write <text>] | memory --topics | memory --topic <name> [--write <text> | --forget] | memory --shared",
     about:
-      "read what you remember between conversations, or replace it; list, read, write or forget a topic file; or read the shared memory the person keeps for every agent (read only)",
+      "when agent memory is on, read or replace your notes, list, read, write or forget a topic file, or read the shared memory the person keeps for every agent",
     run: async (args) => {
       const flags = parseFlags(args);
       // the person writes the shared memory; an agent only reads it

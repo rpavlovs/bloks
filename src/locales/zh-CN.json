@@ -919,7 +919,7 @@
   "beats.yourAgent": "你的智能体",
   "behaviourPage.aStopStopsTheAgent": "停止会让智能体停下。修正或回答会加入它正在做的事情中；如果其引擎无法在中途接收文字，则会重新开始。每个智能体都可以在自己的设置中自行选择。",
   "behaviourPage.agentMemoryDescription": "允许智能体记录笔记并在不同对话中使用共享笔记。",
-  "behaviourPage.agentMemoryInfo": "关闭后，Bloks 将停止为此工作区的所有智能体加载、保存或整理笔记。已保存的笔记仍保留在磁盘上。聊天记录、回顾其他对话和「关于你」可独立使用。文件访问权限不会改变，智能体已经看过的内容也不会被清除。",
+  "behaviourPage.agentMemoryInfo": "关闭后，Bloks 将停止为此工作区的所有智能体加载、保存或整理笔记。已保存的笔记仍保留在磁盘上。聊天记录、回顾其他对话和「关于你」可独立使用。智能体仍有可能直接打开这些文件，并使用之前看过的内容。",
   "behaviourPage.agentToAgentLimit": "智能体之间的上限",
   "behaviourPage.agentsCanNameTheTask": "智能体在转交工作时可以为任务命名。开启后，审核者从一个任务转到下一个任务时，不会被当作一次漫长的对话而中止。用另一个名字做同样的工作也无法绕过总数，而你的下一条消息会重置两个计数。",
   "behaviourPage.agentsStopAfterThisMany": "智能体在彼此回复达到这个数量后会停止，以免它们自行耗尽你的额度。你的下一条消息会重置计数。",

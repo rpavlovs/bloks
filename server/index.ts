@@ -144,7 +144,7 @@ import { CLI_PROVIDERS, CUSTOM_SPEC, MAX_CUSTOM_HEADERS, PROVIDER_SPECS, customH
 import { callbackPage, finishOAuth, startOAuth, supportsOAuth } from "./oauth.ts";
 import type { ModelSelection, PlanUsage, ProviderAdapter, ProviderInstance, ProviderSnapshot, RuntimeEvent, SendTurnInput, TurnPreparation, UsageNotice } from "./contracts.ts";
 import { planNotices, sortNotices } from "./plan-usage.ts";
-import { newId } from "./contracts.ts";
+import { MemoryChanged, newId } from "./contracts.ts";
 
 import { antigravityLegacyMove } from "./drivers/acp.ts";
 import { BUILT_IN_DRIVERS } from "./drivers/builtIn.ts";
@@ -909,6 +909,14 @@ const MEMORY_OFF = "Agent memory is turned off for this workspace.";
 // A tidy or turn that started before a pause must not bring back its
 // old snapshot, even if memory has been switched back on in the meantime.
 let memoryGeneration = 0;
+
+// A prepared prompt may be sent more than once, even after a question
+// has waited for an answer. Keep only the generation in the callback.
+function memoryGuard(generation: number) {
+  return () => {
+    if (generation !== memoryGeneration) throw new MemoryChanged();
+  };
+}
 
 function requireMemory() {
   if (!memoryEnabled()) throw Object.assign(new Error(MEMORY_OFF), { status: 403 });
@@ -10139,6 +10147,8 @@ async function startClaimedTurn(
         }
       }
 
+      const assertMemoryCurrent = standingNow.memory || standingNow.shared || recalledAhead?.notes.some((n) => n.kind === "memory")
+        ? memoryGuard(memoryAtStart) : undefined;
       const sending: SendTurnInput = {
         threadId: task.id,
         ...(claim.preparation ? { preparation: turnPreparation(claim.preparation) } : {}),
@@ -10168,6 +10178,7 @@ async function startClaimedTurn(
               { env: { ...ownSecrets } }
             : {}),
         agentMemory: memoryEnabled(),
+        assertMemoryCurrent,
         // When memory is on, the agent can edit its own workspace: notes
         // must not queue approval cards behind a custom working folder.
         // Not in a shared room, where those notes are the owner's.
@@ -10326,6 +10337,7 @@ async function startClaimedTurn(
           return true;
         };
       }
+      assertMemoryCurrent?.();
       // What an idle compaction sends again later, so its request starts
       // with the same tools and system prompt as this one and reads the
       // cache this turn leaves. Not the words, the transcript, or the
@@ -10356,6 +10368,7 @@ async function startClaimedTurn(
       if (opts.serviceMessages) assertServiceTurn(botId, task.id, opts.serviceMessages);
       // not for a turn already stopped: it ends at the check below
       if (compactHere && !stoppedGettingReady.has(task.id)) {
+        assertMemoryCurrent?.();
         const go = await compactThenSend(bot, task.id, roomId, engine, sending);
         if (!go) {
           // Stopped while the session was being compacted: the turn ends
@@ -10501,9 +10514,7 @@ async function startClaimedTurn(
       }
       // Preparation can span a slow checkout or a computer waking up.
       // Never send a prompt built from notes the owner just switched off.
-      if (memoryAtStart !== memoryGeneration && (standingNow.memory || standingNow.shared || recalledAhead?.notes.some((n) => n.kind === "memory"))) {
-        throw new Error("Agent memory changed while this turn was getting ready. Please send your message again.");
-      }
+      assertMemoryCurrent?.();
       if (opts.serviceMessages) assertServiceTurn(botId, task.id, opts.serviceMessages);
       const textOrigin: { origin: CodexText["origin"]; turnId?: string } = { origin: opts.byYou ? "person" : !opts.recovery && !opts.routine && (opts.from || opts.answering || opts.roomAgentStarted) ? "agent" : opts.recovery ? "unknown" : "other" };
       if (engine.driverKind === "codex") codexOrigins.set(task.id, textOrigin);
@@ -38872,8 +38883,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         } }));
         if (wasEnabled !== memoryEnabled()) {
           memoryGeneration++;
-          // Claude's frozen prompt can contain the very notes just paused.
+          // Both the frozen prompt and the input cached for Claude's
+          // idle compaction can contain the very notes just paused.
           standing.clear();
+          lastSent.clear();
           memoryJournal.discardPending();
         }
         wroteSomething = true;

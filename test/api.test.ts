@@ -2421,6 +2421,29 @@ describe("workspace memory and working folders", () => {
     assert.ok((await app.json(`${agent}/recall?q=violetmeadow`)).hits.length);
   });
 
+  test("an answer to a pending question cannot resend notes after memory is paused", async (t) => {
+    const provider = await fakeProvider(t);
+    provider.state.askOn = "DECIDE-SHIP";
+    provider.state.answerAtOnce = true;
+    const app = await startHarness();
+    t.after(() => app.stop());
+    const bot = await agentOn(app, provider.port, "Ada");
+    const path = `/api/bots/${bot.id}`;
+    await app.json(`${path}/memory`, { method: "PUT", body: JSON.stringify({ text: "lilacnotebook" }) });
+    await app.json(`${path}/messages`, { method: "POST", body: JSON.stringify({ text: "DECIDE-SHIP" }) });
+    const card = await waitFor(async () => (await messagesOf(app, bot)).find((m) => m.kind === "options" && m.card?.requestId)?.card);
+    assert.ok(card);
+    assert.equal(provider.sent("lilacnotebook"), 1);
+    await app.json("/api/config", { method: "PUT", body: JSON.stringify({ memory: { enabled: false } }) });
+    await app.json(`${path}/respond`, {
+      method: "POST",
+      body: JSON.stringify({ requestId: card.requestId, behavior: "answer", message: "Yes" }),
+    });
+    assert.ok(await idle(app, bot));
+    assert.equal(provider.sent("DECIDE-SHIP"), 1);
+    assert.ok((await messagesOf(app, bot)).some((m) => m.text?.includes("Agent memory changed")));
+  });
+
   test("memory topics refuse traversal in any encoding", async () => {
     for (const name of ["..%2Fsecrets.md", "%2e%2e%2fMEMORY.md", "a%2Fb.md", ".hidden.md"]) {
       const res = await h.fetch(`/api/bots/${botId}/memory/topics/${name}`);

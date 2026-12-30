@@ -24,7 +24,7 @@ import type {
   FrozenPreparation,
 } from "../contracts.ts";
 import { callMcpTool, listMcpTools, type McpAccess } from "../composio.ts";
-import { newEventId, newId } from "../contracts.ts";
+import { MemoryChanged, newEventId, newId } from "../contracts.ts";
 import { sendableHeaders, type ProviderSpec } from "../providers.ts";
 import { CREDITS_KIND, CreditsEmpty, EMPTY_WORDS, serviceWords, type CompatAccess } from "../credits.ts";
 import { tagHeaders, type CallTags } from "../bloks-ai.ts";
@@ -768,18 +768,21 @@ export function openAiCompatDriver(spec: ProviderSpec, access?: CompatAccess): P
       const send = async (url: string, init: RequestInit, tags?: CallTags, makeBody?: () => string): Promise<Response> => {
         await credential();
         const extra = access ? tagHeaders(tags) : {};
-        const made = makeBody ? { ...init, body: makeBody() } : init;
         // fetch drops the key when a redirect crosses to another host, but
         // keeps headers of the endpoint's own, which are kept like keys:
         // with any of those, a redirect is refused rather than followed
-        const request: RequestInit = Object.keys(config.headers ?? {}).length ? { ...made, redirect: "error" } : made;
-        let res = await fetch(url, { ...request, headers: { ...headers(), ...extra } });
+        const submit = () => {
+          const made = makeBody ? { ...init, body: makeBody() } : init;
+          const request: RequestInit = Object.keys(config.headers ?? {}).length ? { ...made, redirect: "error" } : made;
+          return fetch(url, { ...request, headers: { ...headers(), ...extra } });
+        };
+        let res = await submit();
         if (res.status === 401 && access) {
           const fresh = await access.refresh(apiKey);
           if (fresh && fresh !== apiKey) {
             await res.body?.cancel().catch(() => {});
             apiKey = fresh;
-            res = await fetch(url, { ...request, headers: { ...headers(), ...extra } });
+            res = await submit();
           }
         }
         if (res.status === 402 && access) {
@@ -1100,7 +1103,7 @@ export function openAiCompatDriver(spec: ProviderSpec, access?: CompatAccess): P
         let usageTotal = { input: 0, output: 0 };
 
         for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-          const { message, usage } = await completeRaw(messages, model, tools, signal, turn.tags, round === 0 ? boundary : undefined, effort);
+          const { message, usage } = await completeRaw(messages, model, tools, signal, turn.tags, boundary, effort);
           if (usage) {
             usageTotal = { input: usageTotal.input + usage.input, output: usageTotal.output + usage.output };
             addPrice(spent, usage);
@@ -1356,9 +1359,15 @@ export function openAiCompatDriver(spec: ProviderSpec, access?: CompatAccess): P
           { role: "user", content: sees ? withImages(turn.text, turn.images) : turn.text },
         ];
         let prepared: ReturnType<FrozenPreparation["commit"]> | undefined;
+        let started = false;
         let confirmed = false;
         const boundary = {
           before() {
+            // Recheck every request, including tool results and a retry
+            // after refreshing credentials. Prepare the user message once.
+            turn.assertMemoryCurrent?.();
+            if (started) return;
+            started = true;
             prepared = turn.preparation?.freeze().commit();
             if (prepared?.text) {
               const words = `${turn.text}\n\n${prepared.text}`;
@@ -1455,7 +1464,7 @@ export function openAiCompatDriver(spec: ProviderSpec, access?: CompatAccess): P
               ...base(threadId, turnId),
               type: "turn.completed",
               ok: false,
-              stopReason: aborted ? "interrupted" : "error",
+              stopReason: aborted || e instanceof MemoryChanged ? "interrupted" : "error",
               cost: priceOf(spent),
               ...unpriced(),
             });
