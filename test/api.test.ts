@@ -2353,6 +2353,23 @@ describe("workspace memory and working folders", () => {
     assert.match(read.text, /short answers/);
   });
 
+  test("a rejected settings change leaves agent memory and the nightly preference alone", async (t) => {
+    const app = await startHarness();
+    t.after(() => app.stop());
+    for (const enabled of [false, true]) {
+      const memory = { enabled, tidy: enabled };
+      await app.json("/api/config", { method: "PUT", body: JSON.stringify({ memory }) });
+      const res = await app.fetch("/api/config", {
+        method: "PATCH",
+        body: JSON.stringify({ memory: { enabled: !enabled, tidy: !enabled }, agentDefaults: { approvals: "always" } }),
+      });
+      assert.equal(res.status, 400);
+      assert.deepEqual((await app.json("/api/config")).memory, memory);
+      assert.deepEqual(JSON.parse(readFileSync(join(app.home, ".bloks", "config.json"), "utf8")).memory, memory);
+      assert.equal((await app.fetch("/api/memory/shared")).status, enabled ? 200 : 403);
+    }
+  });
+
   test("pausing agent memory leaves conversations, profile notes and the saved files intact", async (t) => {
     // Capture what actually reaches a model, including its tool list.
     const provider = await fakeProvider(t);
@@ -3172,6 +3189,32 @@ describe("taking an agent somewhere else", () => {
     });
     return { bot, skill };
   }
+
+  test("an agent export respects the choice on the screen even after memory resumes elsewhere", async (t) => {
+    const app = await startHarness();
+    t.after(() => app.stop());
+    const { bot } = await app.json("/api/bots", { method: "POST", body: JSON.stringify({ name: "Kit" }) });
+    const agent = `/api/bots/${bot.id}`;
+    const put = (path: string, value: unknown) => app.json(path, { method: "PUT", body: JSON.stringify(value) });
+    await put(`${agent}/memory`, { text: "lilacnotebook" });
+    await put(`${agent}/memory/topics/garden.md`, { text: "violetmeadow" });
+    await put("/api/config", { memory: { enabled: false } });
+    assert.equal((await app.json(`${agent}/export`)).memory, undefined);
+    await put("/api/config", { memory: { enabled: true } });
+    const file = await app.json(`${agent}/export?memory=0`);
+    assert.equal(file.agent.name, "Kit");
+    assert.equal(file.memory, undefined);
+    const original = await app.json(`${agent}/export?memory=1`);
+    assert.equal(original.memory.text, "lilacnotebook");
+    assert.equal(original.memory.topics[0].text, "violetmeadow");
+    await put("/api/config", { memory: { enabled: false } });
+    assert.equal((await app.fetch(`${agent}/export?memory=1`)).status, 403);
+    const request = { method: "POST", body: JSON.stringify({ file: original }) };
+    const { preview } = await app.json("/api/agents/import/preview", request);
+    assert.ok(preview.notes.some((note: string) => note.includes("turn on agent memory")));
+    assert.equal((await app.fetch("/api/agents/import", request)).status, 403);
+    assert.equal((await app.fetch("/api/agents/import", { method: "POST", body: JSON.stringify({ file }) })).status, 201);
+  });
 
   test("an agent exports as one file, named after itself", async () => {
     const { bot, skill } = await furnished();

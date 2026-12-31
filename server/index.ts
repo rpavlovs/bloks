@@ -28597,6 +28597,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       const described = await registry.describe();
       const preview = describeAgentFile(file, {
         skillIds: listSkills().map((s) => s.id),
+        memoryEnabled: memoryEnabled(),
         instanceIds: described.map((d) => d.instanceId),
         voiceReady: Boolean(loadConfig().providers?.elevenlabs?.key || loadConfig().providers?.openai?.key),
       });
@@ -29298,8 +29299,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
     if (m && method === "GET") {
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such agent" });
-      const memory = memoryEnabled() ? workspace.readMemoryFile(bot.id).text : "";
-      const topics = !memoryEnabled() ? [] : workspace.listMemoryTopics(bot.id).flatMap((t) => {
+      // The owner may have changed the setting in another window since
+      // this one described the file. Honor an exclusion even after a
+      // resume, and refuse a requested inclusion after a pause. Older
+      // clients send no preference and follow the current setting.
+      const requested = url.searchParams.get("memory");
+      if (requested === "1") requireMemory(asAgent?.taskId);
+      const includeMemory = requested === null ? mayUseMemory(asAgent?.taskId) : requested === "1";
+      const memory = includeMemory ? workspace.readMemoryFile(bot.id).text : "";
+      const topics = !includeMemory ? [] : workspace.listMemoryTopics(bot.id).flatMap((t) => {
         const text = workspace.readMemoryTopic(bot.id, t.name);
         return text === null ? [] : [{ name: t.name, text }];
       });
@@ -29336,6 +29344,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       });
       res.writeHead(200, {
         "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
         "content-disposition": `attachment; filename="${fileNameFor(bot.name)}"`,
       });
       return res.end(JSON.stringify(file, null, 2));
@@ -38901,22 +38910,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         }
       }
       if (isRecord(body.memory) && (typeof body.memory.enabled === "boolean" || typeof body.memory.tidy === "boolean")) {
-        const wasEnabled = memoryEnabled();
         const { enabled, tidy } = body.memory;
-        Object.assign(cfg, saveConfig({ memory: {
+        patch.memory = {
           ...(typeof enabled === "boolean" ? { enabled } : {}),
           ...(typeof tidy === "boolean" ? { tidy } : {}),
-        } }));
-        if (wasEnabled !== memoryEnabled()) {
-          memoryGeneration++;
-          memoryTurns.clear();
-          // Both the frozen prompt and the input cached for Claude's
-          // idle compaction can contain the very notes just paused.
-          standing.clear();
-          lastSent.clear();
-          memoryJournal.discardPending();
-        }
-        wroteSomething = true;
+        };
       }
       if (body.skills && typeof body.skills === "object" && !Array.isArray(body.skills)) {
         const asked = body.skills as Record<string, unknown>;
@@ -39058,7 +39056,19 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       // at the save, not before the checks above that wait on a service
       const { hearingKey: wasHearing, hearingGrant: wasGrant } = cfg.speech ?? {};
       if (patch.speech) patch.speech = { ...patch.speech, ...endedByChoice(cfg.speech, patch.speech) };
+      // A rejected request must never resume memory. Compare at the
+      // final save, after validation that can wait on another service.
+      const hadMemory = memoryEnabled();
       Object.assign(cfg, saveConfig(patch));
+      if (hadMemory !== memoryEnabled()) {
+        memoryGeneration++;
+        memoryTurns.clear();
+        // Both the frozen prompt and the input cached for Claude's
+        // idle compaction can contain the very notes just paused.
+        standing.clear();
+        lastSent.clear();
+        memoryJournal.discardPending();
+      }
       if (wasGrant && !cfg.speech?.hearingGrant) {
         record({ at: Date.now(), kind: "settings.changed", actor: "you", summary: `Hearing: ${store.bot(wasGrant.botId)?.name ?? wasGrant.agent} may no longer reconnect it, since you changed what hears` });
       }

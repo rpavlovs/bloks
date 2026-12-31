@@ -1640,7 +1640,7 @@ function ExportRow({ bot, memory }: { bot: Bot; memory: boolean }) {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch(`/api/bots/${bot.id}/export`);
+      const res = await fetch(`/api/bots/${bot.id}/export?memory=${memory ? "1" : "0"}`);
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error ?? t("settingsPanel.exportFailed"));
       // the filename the server chose, so what lands on disk is what the
       // server says it is rather than something guessed here
