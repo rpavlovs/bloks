@@ -6487,6 +6487,7 @@
   "settingsPanel.engineNoVm": "{engine} はローカル VM を使えないため、このエージェントには画面がなく、VM はほかのエージェントのために空けておかれます。「エンジン」で Claude Code など、使えるエンジンを選んでください。",
   "settingsPanel.export": "書き出し",
   "settingsPanel.exportFailed": "書き出しに失敗しました",
+  "settingsPanel.exportWithoutMemory": "役割、外観、スキルを 1 つのファイルにまとめます。エージェントのメモリがオフのため、メモとトピックは含まれません。",
   "settingsPanel.expressionName.deadpan": "無表情",
   "settingsPanel.expressionName.excited": "興奮",
   "settingsPanel.expressionName.focused": "集中",

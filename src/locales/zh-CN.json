@@ -6487,6 +6487,7 @@
   "settingsPanel.engineNoVm": "{engine} 无法使用本地虚拟机，因此此智能体没有屏幕，虚拟机会留给其他智能体使用。请在“引擎”中选择可以使用的引擎，例如 Claude Code。",
   "settingsPanel.export": "导出",
   "settingsPanel.exportFailed": "导出失败",
+  "settingsPanel.exportWithoutMemory": "将角色、外观和技能保存在一个文件中。智能体记忆已关闭，因此文件不包含笔记和主题。",
   "settingsPanel.expressionName.deadpan": "面无表情",
   "settingsPanel.expressionName.excited": "兴奋",
   "settingsPanel.expressionName.focused": "专注",

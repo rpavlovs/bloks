@@ -6487,6 +6487,7 @@
   "settingsPanel.engineNoVm": "{engine} ne peut pas utiliser la Local VM, donc cet agent n'a pas d'écran et laisse la VM libre pour les autres. Choisis dans Moteur un moteur qui le peut, comme Claude Code.",
   "settingsPanel.export": "Exporter",
   "settingsPanel.exportFailed": "échec de l'exportation",
+  "settingsPanel.exportWithoutMemory": "Un fichier avec son rôle, son apparence et ses compétences. La mémoire des agents est désactivée, donc le fichier ne contient ni notes ni sujets.",
   "settingsPanel.expressionName.deadpan": "impassible",
   "settingsPanel.expressionName.excited": "enthousiaste",
   "settingsPanel.expressionName.focused": "concentré",

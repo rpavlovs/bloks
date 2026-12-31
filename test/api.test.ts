@@ -2379,6 +2379,8 @@ describe("workspace memory and working folders", () => {
       "## Water", "Check the pump each Friday.", "## Wildlife", "Leave space for pollinators.",
     ].join("\n");
     await put(`${memory}/topics/garden.md`, { text: garden });
+    const exported = async () => (await app.json(`${agent}/export`)).memory;
+    assert.equal((await exported()).text, "lilacnotebook");
     await put("/api/memory/shared", { text: "amberlantern" });
     await app.json("/api/profile/notes", { method: "POST", body: JSON.stringify({ text: "Use slatepencil for drawings." }) });
     const on = await turn(ada.id, "cedarorchard apple blossom festival chatquartz");
@@ -2389,6 +2391,7 @@ describe("workspace memory and working folders", () => {
     await put("/api/config", { memory: { tidy: false } });
     const off = await put("/api/config", { memory: { enabled: false } });
     assert.deepEqual(off.memory, { enabled: false, tidy: false });
+    assert.equal(await exported(), undefined);
     assert.equal(off.recall.beforeTurn, true);
     for (const [method, path] of [
       ["GET", memory], ["PUT", memory], ["DELETE", `${memory}/topics/garden.md`],
@@ -2416,6 +2419,7 @@ describe("workspace memory and working folders", () => {
 
     const resumed = await put("/api/config", { memory: { enabled: true } });
     assert.deepEqual(resumed.memory, { enabled: true, tidy: false });
+    assert.equal((await exported()).topics[0].text, garden);
     assert.deepEqual(await app.json(`${memory}/journal`), journal);
     assert.equal((await app.json(memory)).text, "lilacnotebook");
     assert.equal((await app.json("/api/memory/shared")).text, "amberlantern");
@@ -2492,6 +2496,33 @@ describe("workspace memory and working folders", () => {
     await enable(true);
     assert.equal((await read()).status, 403);
     await f.finish(next, bot);
+  });
+
+  test("a memory upload cannot outlive its turn and overwrite a later turn's notes", async (t) => {
+    const { request } = await import("node:http");
+    const { once } = await import("node:events");
+    const f = await controlledChain(t);
+    const bot = await f.hire("Sage");
+    const path = `/api/bots/${bot.id}/memory`;
+    const first = await f.begin(bot);
+    const upload = request(f.h.url + path, {
+      method: "PUT",
+      headers: { "content-type": "application/json", authorization: `Bearer ${first.token}`, expect: "100-continue" },
+    });
+    const response = once(upload, "response");
+    const accepted = once(upload, "continue");
+    upload.flushHeaders();
+    await accepted;
+    upload.write('{"text":"late');
+    await f.finish(first, bot);
+    const second = await f.begin(bot);
+    await f.h.json(path, { method: "PUT", body: JSON.stringify({ text: "new note" }) });
+    upload.end(' note"}');
+    const [res] = await response;
+    res.resume();
+    assert.equal(res.statusCode, 403);
+    assert.equal((await f.h.json(path)).text, "new note");
+    await f.finish(second, bot);
   });
 
   test("memory topics refuse traversal in any encoding", async () => {

@@ -3,6 +3,7 @@
 // changing an agent must change its next persona without losing history.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -113,7 +114,12 @@ process.stdin.on("data", (chunk) => (input += chunk));
   writeFileSync(join(home, ".bloks", "config.json"), JSON.stringify({
     instances: { claude: { driver: "claudeAgent", config: { cli, permissionMode: "bypassPermissions" } } },
   }));
-  const h = await startHarness({ HOME: home, ...env });
+  let h = await startHarness({ HOME: home, ...env });
+  const restart = async (seed: (dir: string) => void) => {
+    await h.stop();
+    seed(join(home, ".bloks"));
+    h = await startHarness({ HOME: home, ...env });
+  };
   stop = () => h.stop();
   const { bot } = await h.json("/api/bots", {
     method: "POST", body: JSON.stringify({ name: "Prompt reader", description: "OLD_ABOUT", skills: ["OLD_SKILL"] }),
@@ -155,8 +161,49 @@ process.stdin.on("data", (chunk) => (input += chunk));
     }
     assert.fail(`the fake CLI was not run ${n} times: ${h.logs().slice(-800)}`);
   };
-  return { h, bot, patch, turn, calls, setVersion, forgetSessions, failNextResume, settle, holdFile };
+  return { get h() { return h; }, restart, bot, patch, turn, calls, setVersion, forgetSessions, failNextResume, settle, holdFile };
 }
+
+test("resuming memory during a shared room's plan lookup only affects later turns", async (t) => {
+  let release: (() => void) | undefined;
+  const relay = createServer((req, res) => {
+    if (req.url !== "/space/agent/plan") return res.writeHead(404).end();
+    release = () => res.end(JSON.stringify({ plan: "team" }));
+  });
+  await new Promise<void>((ready) => relay.listen(0, "127.0.0.1", ready));
+  t.after(() => { relay.closeAllConnections(); relay.close(); });
+  const address = relay.address();
+  assert.ok(address && typeof address !== "string");
+  const f = await setup(t, { version: "2.1.300 (Claude Code)", supportsFlag: true }, { BLOKS_LOOPBACK_ONLY: "1" });
+  const { bot: other } = await f.h.json("/api/bots", { method: "POST", body: JSON.stringify({ name: "Scout" }) });
+  const { blok } = await f.h.json("/api/bloks", {
+    method: "POST", body: JSON.stringify({ name: "Garden", memberIds: [f.bot.id, other.id], leadId: f.bot.id }),
+  });
+  await f.h.json(`/api/bots/${f.bot.id}/memory`, { method: "PUT", body: JSON.stringify({ text: "lilacnotebook" }) });
+  // Start with an already shared room, so the turn itself is the first
+  // thing that needs the plan. The owner has allowed notes in this room.
+  await f.restart((dir) => {
+    const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
+    config.relay = { enabled: true, url: `http://127.0.0.1:${address.port}`, agentToken: "fixture-relay-agent" };
+    config.memory = { enabled: false };
+    writeFileSync(join(dir, "config.json"), JSON.stringify(config));
+    const sharing = { since: 1, history: "all", tools: "conversation", memoryFor: [f.bot.id], ownerTools: { browser: true } };
+    writeFileSync(join(dir, "bloks.json"), JSON.stringify([{ ...blok, leadOnly: true, sharing }]));
+  });
+  const ask = () => f.h.fetch(`/api/bloks/${blok.id}/messages`, { method: "POST", body: JSON.stringify({ text: "Any news?" }) });
+  assert.equal((await f.h.json("/api/config")).memory.enabled, false);
+  const first = ask();
+  const answer = await waitFor(() => release);
+  assert.ok(answer, "the room checked the plan");
+  await f.h.json("/api/config", { method: "PUT", body: JSON.stringify({ memory: { enabled: true } }) });
+  answer();
+  assert.ok((await first).ok);
+  const [before] = await f.settle(1);
+  assert.doesNotMatch(before.persona + before.prompt, /lilacnotebook|You keep persistent memory/);
+  assert.ok((await ask()).ok);
+  const [, after] = await f.settle(2);
+  assert.match(after.persona + after.prompt, /lilacnotebook/);
+});
 
 test("a resumed Claude turn uses current About and skills with the same session and history", async (t) => {
   const h = await setup(t, { version: "2.1.289 (Claude Code)", supportsFlag: true });
